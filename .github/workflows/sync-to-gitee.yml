@@ -11,6 +11,8 @@ on:
 jobs:
   sync-to-gitee:
     runs-on: ubuntu-latest
+    env:
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v7
@@ -18,10 +20,9 @@ jobs:
           fetch-depth: 0
 
       - name: Push Mirror to Gitee
-        # Skip when the repository has no GITEE_TOKEN secret configured.
-        if: ${{ secrets.GITEE_TOKEN != '' }}
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        # Skip when the repository has no GITEE_TOKEN secret configured. The secrets
+        # context is not allowed in a step-level `if`, so read the job-level env.
+        if: ${{ env.GITEE_TOKEN != '' }}
         run: |
           echo "[*] Configuring Gitee remote..."
           git remote add gitee "https://faintonce:${GITEE_TOKEN}@gitee.com/faintonce/open-revo.git"
