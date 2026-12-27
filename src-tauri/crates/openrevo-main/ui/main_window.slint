@@ -52,6 +52,11 @@ export component MainWindow inherits Window {
     in-out property <bool> is_thin_and_light: false;
     in-out property <int> battery_percent: 99;
     in-out property <string> battery_mode: "station";
+    in-out property <int> battery_custom_start: 40;
+    in-out property <int> battery_custom_stop: 70;
+    in-out property <bool> battery_thresholds_supported: true;
+    in-out property <string> battery_threshold_feedback: "";
+    in-out property <bool> battery_threshold_error: false;
     in-out property <bool> usb_charge_enabled: false;
     in-out property <bool> ac_recovery_enabled: false;
     in-out property <bool> high_perf_scheme: true;
@@ -623,6 +628,7 @@ export component MainWindow inherits Window {
     callback toggle_sleep_guard_option(string);
     callback toggle_power_option(string);
     callback select_battery_mode(string);
+    callback save_battery_thresholds(int, int);
 
     // 1. Mini Drawer Mode
     if !root.is_expanded: DrawerView {
@@ -873,6 +879,11 @@ export component MainWindow inherits Window {
         is_ac_online: root.is_ac_online;
         battery_mode: root.battery_mode;
         battery_limit: root.battery_limit;
+        battery_custom_start: root.battery_custom_start;
+        battery_custom_stop: root.battery_custom_stop;
+        battery_thresholds_supported: root.battery_thresholds_supported;
+        battery_threshold_feedback: root.battery_threshold_feedback;
+        battery_threshold_error: root.battery_threshold_error;
         usb_charge_enabled: root.usb_charge_enabled;
         ac_recovery_enabled: root.ac_recovery_enabled;
         high_perf_scheme: root.high_perf_scheme;
@@ -890,6 +901,7 @@ export component MainWindow inherits Window {
         toggle_sleep_guard_option(opt) => { root.toggle_sleep_guard_option(opt); }
         toggle_power_option(opt) => { root.toggle_power_option(opt); }
         select_battery_mode(m) => { root.select_battery_mode(m); }
+        save_battery_thresholds(s, e) => { root.save_battery_thresholds(s, e); }
 
         fan_boost: root.fan_boost;
         has_fan_boost: root.has_fan_boost;

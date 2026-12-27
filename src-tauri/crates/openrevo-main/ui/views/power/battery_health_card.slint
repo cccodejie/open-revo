@@ -1,13 +1,50 @@
+import { LineEdit } from "std-widgets.slint";
 import { AppTheme } from "../../theme.slint";
 import { AppI18n } from "../../i18n.slint";
 
 export component BatteryHealthCard inherits Rectangle {
     in-out property <int> battery_percent: 99;
     in-out property <bool> is_ac_online: true;
-    in-out property <string> battery_mode: "station"; // "long_life" | "balance" | "station"
-    in-out property <int> battery_limit: 60;          // 100 | 80 | 60
+    in-out property <string> battery_mode: "station"; // "long_life" | "balance" | "station" | "custom"
+    in-out property <int> battery_limit: 60;          // stop-charge level reported by host
+    in-out property <int> battery_custom_start: 40;
+    in-out property <int> battery_custom_stop: 70;
+    in-out property <bool> battery_thresholds_supported: true;
+    in-out property <string> battery_threshold_feedback: "";
+    in-out property <bool> battery_threshold_error: false;
+
+    property <string> local_error: "";
 
     callback select_battery_mode(string);
+    callback save_battery_thresholds(int, int);
+
+    pure function t(key: string, fallback: string) -> string {
+        let v = AppI18n.tr(AppI18n.rev, key);
+        return v == key ? fallback : v;
+    }
+
+    function try_save() {
+        if (!root.battery_thresholds_supported) {
+            root.local_error = root.t("power.bat_threshold_unsupported", "当前机型仅支持三档预设，不支持自定义充电限制");
+            return;
+        }
+        let s = start_edit.text.to-float();
+        let e = end_edit.text.to-float();
+        if (start_edit.text == "" || end_edit.text == "" || s != Math.round(s) || e != Math.round(e) || s < 1 || s > 100 || e < 1 || e > 100 || s >= e) {
+            root.local_error = root.t("power.bat_threshold_invalid", "电量百分比需为 1~100 的整数，且开始充电百分比必须低于停止充电百分比");
+            return;
+        }
+        root.local_error = "";
+        root.save_battery_thresholds(Math.round(s), Math.round(e));
+    }
+
+    init => {
+        start_edit.text = root.battery_custom_start;
+        end_edit.text = root.battery_custom_stop;
+    }
+    changed battery_custom_start => { start_edit.text = root.battery_custom_start; }
+    changed battery_custom_stop => { end_edit.text = root.battery_custom_stop; }
+    changed battery_threshold_feedback => { root.local_error = ""; }
 
     border-radius: 8px;
     background: AppTheme.surface_card;
@@ -45,9 +82,9 @@ export component BatteryHealthCard inherits Rectangle {
                 Rectangle {
                     height: 44px;
                     border-radius: 6px;
-                    background: (root.battery_mode == "long_life" || root.battery_limit == 100) ? #10b98114 : (t_m1.has-hover ? AppTheme.surface_card_hover : AppTheme.surface_pill);
+                    background: (root.battery_mode == "long_life") ? #10b98114 : (t_m1.has-hover ? AppTheme.surface_card_hover : AppTheme.surface_pill);
                     border-width: 1px;
-                    border-color: (root.battery_mode == "long_life" || root.battery_limit == 100) ? #10b98170 : AppTheme.border_subtle;
+                    border-color: (root.battery_mode == "long_life") ? #10b98170 : AppTheme.border_subtle;
 
                     t_m1 := TouchArea {
                         mouse-cursor: pointer;
@@ -67,10 +104,10 @@ export component BatteryHealthCard inherits Rectangle {
                             border-radius: 7px;
                             background: transparent;
                             border-width: 1.5px;
-                            border-color: (root.battery_mode == "long_life" || root.battery_limit == 100) ? #10b981 : AppTheme.border_highlight;
+                            border-color: (root.battery_mode == "long_life") ? #10b981 : AppTheme.border_highlight;
                             y: (parent.height - self.height) / 2;
 
-                            if (root.battery_mode == "long_life" || root.battery_limit == 100): Rectangle {
+                            if (root.battery_mode == "long_life"): Rectangle {
                                 width: 6px;
                                 height: 6px;
                                 border-radius: 3px;
@@ -87,7 +124,7 @@ export component BatteryHealthCard inherits Rectangle {
                                 text: AppI18n.tr(AppI18n.rev, "power.longevity_mode");
                                 font-size: 11px;
                                 font-weight: 700;
-                                color: (root.battery_mode == "long_life" || root.battery_limit == 100) ? #10b981 : AppTheme.text_primary;
+                                color: (root.battery_mode == "long_life") ? #10b981 : AppTheme.text_primary;
                             }
                             Text {
                                 text: AppI18n.tr(AppI18n.rev, "power.longevity_desc");
@@ -102,9 +139,9 @@ export component BatteryHealthCard inherits Rectangle {
                 Rectangle {
                     height: 44px;
                     border-radius: 6px;
-                    background: (root.battery_mode == "balance" || root.battery_limit == 80) ? #3b82f614 : (t_m2.has-hover ? AppTheme.surface_card_hover : AppTheme.surface_pill);
+                    background: (root.battery_mode == "balance") ? #3b82f614 : (t_m2.has-hover ? AppTheme.surface_card_hover : AppTheme.surface_pill);
                     border-width: 1px;
-                    border-color: (root.battery_mode == "balance" || root.battery_limit == 80) ? #3b82f670 : AppTheme.border_subtle;
+                    border-color: (root.battery_mode == "balance") ? #3b82f670 : AppTheme.border_subtle;
 
                     t_m2 := TouchArea {
                         mouse-cursor: pointer;
@@ -124,10 +161,10 @@ export component BatteryHealthCard inherits Rectangle {
                             border-radius: 7px;
                             background: transparent;
                             border-width: 1.5px;
-                            border-color: (root.battery_mode == "balance" || root.battery_limit == 80) ? #3b82f6 : AppTheme.border_highlight;
+                            border-color: (root.battery_mode == "balance") ? #3b82f6 : AppTheme.border_highlight;
                             y: (parent.height - self.height) / 2;
 
-                            if (root.battery_mode == "balance" || root.battery_limit == 80): Rectangle {
+                            if (root.battery_mode == "balance"): Rectangle {
                                 width: 6px;
                                 height: 6px;
                                 border-radius: 3px;
@@ -144,7 +181,7 @@ export component BatteryHealthCard inherits Rectangle {
                                 text: AppI18n.tr(AppI18n.rev, "power.balance_mode");
                                 font-size: 11px;
                                 font-weight: 700;
-                                color: (root.battery_mode == "balance" || root.battery_limit == 80) ? #3b82f6 : AppTheme.text_primary;
+                                color: (root.battery_mode == "balance") ? #3b82f6 : AppTheme.text_primary;
                             }
                             Text {
                                 text: AppI18n.tr(AppI18n.rev, "power.balance_desc");
@@ -159,9 +196,9 @@ export component BatteryHealthCard inherits Rectangle {
                 Rectangle {
                     height: 44px;
                     border-radius: 6px;
-                    background: (root.battery_mode == "station" || root.battery_limit == 60) ? #06b6d414 : (t_m3.has-hover ? AppTheme.surface_card_hover : AppTheme.surface_pill);
+                    background: (root.battery_mode == "station") ? #06b6d414 : (t_m3.has-hover ? AppTheme.surface_card_hover : AppTheme.surface_pill);
                     border-width: 1px;
-                    border-color: (root.battery_mode == "station" || root.battery_limit == 60) ? #06b6d470 : AppTheme.border_subtle;
+                    border-color: (root.battery_mode == "station") ? #06b6d470 : AppTheme.border_subtle;
 
                     t_m3 := TouchArea {
                         mouse-cursor: pointer;
@@ -181,10 +218,10 @@ export component BatteryHealthCard inherits Rectangle {
                             border-radius: 7px;
                             background: transparent;
                             border-width: 1.5px;
-                            border-color: (root.battery_mode == "station" || root.battery_limit == 60) ? #06b6d4 : AppTheme.border_highlight;
+                            border-color: (root.battery_mode == "station") ? #06b6d4 : AppTheme.border_highlight;
                             y: (parent.height - self.height) / 2;
 
-                            if (root.battery_mode == "station" || root.battery_limit == 60): Rectangle {
+                            if (root.battery_mode == "station"): Rectangle {
                                 width: 6px;
                                 height: 6px;
                                 border-radius: 3px;
@@ -201,12 +238,160 @@ export component BatteryHealthCard inherits Rectangle {
                                 text: AppI18n.tr(AppI18n.rev, "power.station_mode");
                                 font-size: 11px;
                                 font-weight: 700;
-                                color: (root.battery_mode == "station" || root.battery_limit == 60) ? #06b6d4 : AppTheme.text_primary;
+                                color: (root.battery_mode == "station") ? #06b6d4 : AppTheme.text_primary;
                             }
                             Text {
                                 text: AppI18n.tr(AppI18n.rev, "power.station_desc");
                                 font-size: 8.5px;
                                 color: AppTheme.text_muted;
+                            }
+                        }
+                    }
+                }
+
+                // Mode 4: 自定义模式 (custom charge window)
+                Rectangle {
+                    border-radius: 6px;
+                    background: root.battery_mode == "custom" ? #f59e0b14 : AppTheme.surface_pill;
+                    border-width: 1px;
+                    border-color: root.battery_mode == "custom" ? #f59e0b70 : AppTheme.border_subtle;
+                    opacity: root.battery_thresholds_supported ? 1.0 : 0.55;
+
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+
+                        // Header row: click to apply saved custom window (radio + title only, so inputs stay independent)
+                        Rectangle {
+                            height: 32px;
+                            TouchArea {
+                                mouse-cursor: root.battery_thresholds_supported ? pointer : default;
+                                enabled: root.battery_thresholds_supported;
+                                clicked => { root.select_battery_mode("custom"); }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                Rectangle {
+                                    width: 14px;
+                                    height: 14px;
+                                    border-radius: 7px;
+                                    background: transparent;
+                                    border-width: 1.5px;
+                                    border-color: root.battery_mode == "custom" ? #f59e0b : AppTheme.border_highlight;
+                                    y: (parent.height - self.height) / 2;
+
+                                    if root.battery_mode == "custom": Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: #f59e0b;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: root.t("power.bat_custom_mode", "自定义模式");
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        color: root.battery_mode == "custom" ? #f59e0b : AppTheme.text_primary;
+                                    }
+                                    Text {
+                                        text: root.t("power.bat_custom_desc", "电量到达设定百分比开始充电，到达设定百分比停止充电");
+                                        font-size: 8.5px;
+                                        color: AppTheme.text_muted;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Editor row: [xx]% 开始充电  [xx]% 停止充电  [保存]
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            Text {
+                                text: root.t("power.bat_charge_start_label", "开始充电");
+                                font-size: 10px;
+                                color: AppTheme.text_muted;
+                                vertical-alignment: center;
+                            }
+                            start_edit := LineEdit {
+                                width: 50px;
+                                height: 26px;
+                                font-size: 11px;
+                                input-type: InputType.number;
+                                read-only: !root.battery_thresholds_supported;
+                                y: (parent.height - self.height) / 2;
+                                accepted => { root.try_save(); }
+                            }
+                            Text {
+                                text: "%";
+                                font-size: 10px;
+                                color: AppTheme.text_muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.t("power.bat_charge_stop_label", "停止充电");
+                                font-size: 10px;
+                                color: AppTheme.text_muted;
+                                vertical-alignment: center;
+                            }
+                            end_edit := LineEdit {
+                                width: 50px;
+                                height: 26px;
+                                font-size: 11px;
+                                input-type: InputType.number;
+                                read-only: !root.battery_thresholds_supported;
+                                y: (parent.height - self.height) / 2;
+                                accepted => { root.try_save(); }
+                            }
+                            Text {
+                                text: "%";
+                                font-size: 10px;
+                                color: AppTheme.text_muted;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 54px;
+                                height: 26px;
+                                border-radius: 4px;
+                                background: save_ta.has-hover && root.battery_thresholds_supported ? #38bdf826 : #38bdf814;
+                                border-width: 1px;
+                                border-color: #38bdf880;
+                                y: (parent.height - self.height) / 2;
+
+                                save_ta := TouchArea {
+                                    mouse-cursor: root.battery_thresholds_supported ? pointer : default;
+                                    enabled: root.battery_thresholds_supported;
+                                    clicked => { root.try_save(); }
+                                }
+                                Text {
+                                    text: root.t("power.bat_threshold_save", "保存");
+                                    font-size: 10.5px;
+                                    font-weight: 700;
+                                    color: #38bdf8;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        // Feedback line (local validation or host write result)
+                        Rectangle {
+                            height: 13px;
+                            if (root.local_error != "" || root.battery_threshold_feedback != ""): Text {
+                                text: root.local_error != "" ? root.local_error : root.battery_threshold_feedback;
+                                font-size: 9px;
+                                color: (root.local_error != "" || root.battery_threshold_error) ? #f43f5e : #10b981;
+                                width: parent.width;
+                                overflow: elide;
                             }
                         }
                     }

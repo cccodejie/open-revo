@@ -467,6 +467,10 @@ pub fn sync_slint_power_state() {
             "unlock_battery_limit": cfg.unlock_battery_power_limit,
             "battery_mode": info.battery_mode,
             "battery_limit": info.battery_limit,
+            "battery_charge_start": info.battery_charge_start,
+            "battery_custom_start": info.battery_custom.start,
+            "battery_custom_stop": info.battery_custom.stop,
+            "battery_thresholds_supported": info.battery_thresholds_supported,
             "usb_charge_enabled": info.usb_charge_enabled,
             "ac_recovery_enabled": info.ac_recovery_enabled,
             "high_perf_scheme": info.high_perf_scheme,
@@ -485,13 +489,10 @@ pub fn sync_slint_power_state() {
     } else {
         let cfg = crate::system::config::load_config();
         let (percent, is_ac, _) = crate::commands::power_cmd::get_live_power_status();
-        let mode = if cfg.battery_limit >= 95 {
-            "long_life"
-        } else if cfg.battery_limit <= 65 {
-            "station"
-        } else {
-            "balance"
-        };
+        let ec_window = crate::driver::ec_bridge::get_global_ec().lock().get_battery_window();
+        let fallback_window = crate::system::power::battery::active(&cfg);
+        let hardware_window = if ec_window.stop > 0 { ec_window } else { fallback_window };
+        let mode = crate::system::power::battery::resolve_active_mode(&cfg, hardware_window);
         send_slint_ipc_message(serde_json::json!({
             "action": "sync_power_settings",
             "power_mode": cfg.power_mode,
@@ -502,6 +503,10 @@ pub fn sync_slint_power_state() {
             "unlock_battery_limit": cfg.unlock_battery_power_limit,
             "battery_mode": mode,
             "battery_limit": cfg.battery_limit,
+            "battery_charge_start": hardware_window.start,
+            "battery_custom_start": cfg.battery_custom_window.start,
+            "battery_custom_stop": cfg.battery_custom_window.stop,
+            "battery_thresholds_supported": crate::driver::ec_bridge::exposes_charge_window(),
             "usb_charge_enabled": cfg.usb_charge_enabled,
             "ac_recovery_enabled": cfg.ac_recovery_enabled,
             "high_perf_scheme": cfg.high_perf_scheme,

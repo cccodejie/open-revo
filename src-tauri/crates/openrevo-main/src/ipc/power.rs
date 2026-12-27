@@ -33,6 +33,15 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             if let Some(bl) = val.get("battery_limit").and_then(|v| v.as_i64()) {
                 ui.set_battery_limit(bl as i32);
             }
+            if let Some(cs) = val.get("battery_custom_start").and_then(|v| v.as_i64()) {
+                ui.set_battery_custom_start(cs as i32);
+            }
+            if let Some(cp) = val.get("battery_custom_stop").and_then(|v| v.as_i64()) {
+                ui.set_battery_custom_stop(cp as i32);
+            }
+            if let Some(sup) = val.get("battery_thresholds_supported").and_then(|v| v.as_bool()) {
+                ui.set_battery_thresholds_supported(sup);
+            }
             if let Some(uc) = val.get("usb_charge_enabled").and_then(|v| v.as_bool()) {
                 ui.set_usb_charge_enabled(uc);
             }
@@ -134,6 +143,14 @@ pub fn handle(action: &str, val: &serde_json::Value, ui: &MainWindow) -> bool {
             }
             if let Some(msg) = val.get("restore_plan_msg").and_then(|v| v.as_str()) {
                 ui.set_restore_plan_msg(msg.into());
+            }
+            true
+        }
+        "battery_threshold_result" => {
+            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
+                ui.set_battery_threshold_feedback(text.into());
+                ui.set_battery_threshold_error(!ok);
             }
             true
         }

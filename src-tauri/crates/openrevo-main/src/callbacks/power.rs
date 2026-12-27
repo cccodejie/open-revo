@@ -141,12 +141,22 @@ pub fn register(window: &MainWindow, ui_weak: slint::Weak<MainWindow>) {
             let limit = match m_str {
                 "long_life" => 100,
                 "station" => 60,
+                "custom" => ui.get_battery_custom_stop(),
                 _ => 80,
             };
             ui.set_battery_mode(mode.clone());
             ui.set_battery_limit(limit);
             ipc::send_action_to_host("select_battery_mode", serde_json::json!({ "mode": m_str }));
         }
+    });
+
+    let ui_cb = ui_weak.clone();
+    window.on_save_battery_thresholds(move |start, stop| {
+        if let Some(ui) = ui_cb.upgrade() {
+            ui.set_battery_custom_start(start);
+            ui.set_battery_custom_stop(stop);
+        }
+        ipc::send_action_to_host("set_battery_charge_thresholds", serde_json::json!({ "start": start, "stop": stop }));
     });
 
     let ui_cb = ui_weak.clone();

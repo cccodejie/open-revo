@@ -11,7 +11,12 @@ export component DashboardPowerView inherits Rectangle {
     // Power & Battery State
     in-out property <int> battery_percent: 99;
     in-out property <bool> is_ac_online: true;
-    in-out property <string> battery_mode: "station"; // "long_life" | "balance" | "station"
+    in-out property <string> battery_mode: "station"; // "long_life" | "balance" | "station" | "custom"
+    in-out property <int> battery_custom_start: 40;
+    in-out property <int> battery_custom_stop: 70;
+    in-out property <bool> battery_thresholds_supported: true;
+    in-out property <string> battery_threshold_feedback: "";
+    in-out property <bool> battery_threshold_error: false;
     in-out property <int> battery_limit: 60;          // 100 | 80 | 60
 
     // Hardware Power Options
@@ -35,6 +40,7 @@ export component DashboardPowerView inherits Rectangle {
     callback toggle_sleep_guard_option(string);
     callback toggle_power_option(string);
     callback select_battery_mode(string);
+    callback save_battery_thresholds(int, int);
 
     VerticalLayout {
         padding: 14px;
@@ -157,7 +163,13 @@ export component DashboardPowerView inherits Rectangle {
             is_ac_online: root.is_ac_online;
             battery_mode: root.battery_mode;
             battery_limit: root.battery_limit;
+            battery_custom_start: root.battery_custom_start;
+            battery_custom_stop: root.battery_custom_stop;
+            battery_thresholds_supported: root.battery_thresholds_supported;
+            battery_threshold_feedback: root.battery_threshold_feedback;
+            battery_threshold_error: root.battery_threshold_error;
             select_battery_mode(mode) => { root.select_battery_mode(mode); }
+            save_battery_thresholds(s, e) => { root.save_battery_thresholds(s, e); }
         }
     }
 }
