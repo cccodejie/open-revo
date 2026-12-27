@@ -427,8 +427,7 @@ pub fn read_power_settings(ec_state: &SharedEcBridge) -> PowerSettingsInfo {
     let is_dc = is_dc_round_plugged_in();
     let hardware = {
         let window = ec_state.lock().get_battery_window();
-        // The EC has not been read yet: report the saved window instead.
-        if window.stop > 0 { window } else { battery::active(&cfg) }
+        battery::live_window(window, &cfg)
     };
     let mode = battery::resolve_active_mode(&cfg, hardware);
 
@@ -617,7 +616,7 @@ pub fn query_sleep_guard_registry_states(cfg: &crate::system::config::AppConfig)
         battery_mode: mode.to_string(),
         battery_limit: hardware.stop,
         battery_charge_start: hardware.start,
-        battery_thresholds_supported: crate::driver::ec_bridge::has_ec_byte_transport(),
+        battery_thresholds_supported: crate::driver::ec_bridge::supports_custom_charge_window(),
         battery_custom: cfg.battery_custom_window,
         battery_hardware_limit_enabled: cfg.battery_hardware_limit_enabled,
         usb_charge_enabled: usb_charge,
@@ -699,7 +698,7 @@ pub fn set_battery_mode(
     mode: String,
     ec_state: State<'_, SharedEcBridge>,
 ) -> Result<PowerSettingsInfo, String> {
-    let supports_window = crate::driver::ec_bridge::has_ec_byte_transport();
+    let supports_window = crate::driver::ec_bridge::supports_custom_charge_window();
     if mode == battery::CUSTOM_MODE && !supports_window {
         return Err("当前机型暂不支持自定义充电阈值写入，请使用三档预设模式".to_string());
     }

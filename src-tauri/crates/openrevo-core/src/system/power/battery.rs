@@ -141,6 +141,24 @@ pub fn sanitize(cfg: &mut AppConfig) {
     }
 }
 
+/// Window to display to the user for live status reads. On ITE PMC2 machines the
+/// background byte-EC poller does not read charge limits, so query PMC2 directly.
+pub fn live_window(cached: ChargeThresholds, cfg: &AppConfig) -> ChargeThresholds {
+    if crate::driver::ec_bridge::is_ite_pmc2_platform() {
+        if let Some(s) = crate::hal::get_hardware_driver().get_battery_limit_status() {
+            if !s.enabled {
+                return ChargeThresholds { start: stock_start(100), stop: 100 };
+            }
+            let start = s.t1_system();
+            let stop = s.effective_limit_system();
+            if (1..=100).contains(&start) && (1..=100).contains(&stop) && start < stop {
+                return ChargeThresholds { start, stop };
+            }
+        }
+    }
+    if cached.stop > 0 { cached } else { active(cfg) }
+}
+
 /// Health mode matching the window the hardware enforces right now.
 ///
 /// A window the app just wrote is matched against `active(cfg)` so a custom

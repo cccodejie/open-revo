@@ -284,7 +284,7 @@ pub fn spawn_hardware_state_restore(ec_for_restore: crate::driver::ec_bridge::Sh
                 60 => Some(crate::hal::BatteryHealthMode::Station),
                 _ => None,
             };
-            if !battery::is_factory_window(window) && crate::driver::ec_bridge::exposes_charge_window() {
+            if !battery::is_factory_window(window) && crate::driver::ec_bridge::supports_custom_charge_window() {
                 // A user-saved window has no preset twin: replay it the way it was saved.
                 ec_for_restore.lock().apply_battery_thresholds(window.start, window.stop, cfg.battery_hardware_limit_enabled);
             } else if let Some(bm) = batt_mode {

@@ -65,11 +65,11 @@ pub fn handle(action: &str, val: &serde_json::Value, app: Option<&AppHandle>) ->
         }
         "select_battery_mode" => {
             if let Some(mode) = val.get("mode").and_then(|v| v.as_str()) {
-                if mode == "custom" && !crate::driver::ec_bridge::has_ec_byte_transport() {
+                if mode == "custom" && !crate::driver::ec_bridge::supports_custom_charge_window() {
                     crate::system::slint_window::send_slint_ipc_message(serde_json::json!({
                         "action": "battery_threshold_result",
                         "ok": false,
-                        "text": "当前机型暂不支持自定义充电阈值写入（无标准 EC 读写通道），请使用三档预设模式或点击保存查看详情",
+                        "text": "当前机型暂不支持自定义充电阈值写入（无可用写入通道），请使用三档预设模式或点击保存查看详情",
                     }));
                     return true;
                 }

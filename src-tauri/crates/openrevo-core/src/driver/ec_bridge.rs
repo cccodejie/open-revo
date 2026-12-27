@@ -59,6 +59,19 @@ pub fn has_ec_byte_transport() -> bool {
     wmi_ec::is_acpi_driver_available() || crate::driver::wmi_mulong::is_mulong_available()
 }
 
+/// Whether the matched model uses the ITE IT5571 PMC2 dual-threshold charge controller
+/// (Xingyao 14 P916F, reached via the embedded Ring0 Bldring port driver).
+pub fn is_ite_pmc2_platform() -> bool {
+    crate::hal::declarative::load_matched_manifest()
+        .map(|m| m.capabilities.battery_limit_mode.as_deref() == Some("ite_pmc2"))
+        .unwrap_or(false)
+}
+
+/// Whether custom (user-defined start/stop) charge thresholds can be written on this machine.
+pub fn supports_custom_charge_window() -> bool {
+    has_ec_byte_transport() || is_ite_pmc2_platform()
+}
+
 /// Fold the polled charge-limit registers into the window the hardware enforces.
 ///
 /// Bit 7 of the upper register flags "limit reached"; the remaining bits are the
@@ -479,14 +492,17 @@ impl EcBridge {
 
         thread::spawn(move || {
             if !exposes_charge_window() {
-                // Preset-only platforms: the HAL knows the three health modes and nothing finer.
-                let health_mode = match battery::mode_for_stop(stop) {
-                    "long_life" => crate::hal::BatteryHealthMode::LongLife,
-                    "station" => crate::hal::BatteryHealthMode::Station,
-                    _ => crate::hal::BatteryHealthMode::Balance,
-                };
+                // Non-legacy-EC platforms: delegate through the HAL (ITE PMC2 on Xingyao 14 supports
+                // arbitrary ceilings and full dual thresholds; others collapse to factory presets).
                 let hal = crate::hal::get_hardware_driver();
-                let _ = hal.set_battery_health(health_mode);
+                let res = if is_ite_pmc2_platform() && !battery::is_factory_window(ChargeThresholds { start, stop }) {
+                    hal.set_battery_limit_window(start, stop)
+                } else {
+                    hal.set_battery_limit_percent(stop)
+                };
+                if let Err(e) = res {
+                    crate::log_warn!("EC_BATTERY", "Failed to apply battery limit {}% via HAL: {}", stop, e);
+                }
                 return;
             }
 
@@ -542,6 +558,30 @@ impl EcBridge {
         if !(1..=100).contains(&start) || !(1..=100).contains(&stop) || start >= stop {
             return Err("电量百分比需为 1~100 的整数，且开始充电百分比必须低于停止充电百分比".to_string());
         }
+
+        // ITE PMC2 (Xingyao 14 P916F): write T1/T2 via Ring0 PMC2 port transactions with read-back.
+        if is_ite_pmc2_platform() {
+            let mgr = crate::driver::bld_driver_mgr::BldDriverManager::get_or_init()
+                .map_err(|e| format!("ITE PMC2 端口驱动初始化失败（请以管理员权限运行）: {}", e))?;
+            let status = mgr
+                .pmc2_apply_charge_window(start, stop)
+                .map_err(|e| format!("PMC2 阈值写入失败: {}", e))?;
+            {
+                let mut c = self.cache.lock();
+                // Cache stores the user-visible percentage basis reported by UI/config.
+                c.battery_limit = stop;
+                c.battery_charge_start = start;
+                c.battery_window_custom = true;
+                c.battery_limit_cooldown_until = Instant::now() + Duration::from_secs(5);
+            }
+            crate::log_info!(
+                "EC_BATTERY",
+                "ITE PMC2 custom charge window applied: requested start={}% stop={}%, readback enabled={} T1={} T2={}",
+                start, stop, status.enabled, status.t1, status.t2
+            );
+            return Ok(());
+        }
+
         // Require a real EC byte-transport. Tongfang/Mulong EC registers (ADDR_BATTERY_LIMIT_UP/DOWN)
         // are not proven on WMI-mailbox-only models (e.g. Xingyao 14 P916F, where limit uses PMC2 0x68/0x6C).
         if !has_ec_byte_transport() {

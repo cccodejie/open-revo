@@ -7,9 +7,39 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use parking_lot::Mutex;
 use libloading::{Library, Symbol};
+use serde::{Deserialize, Serialize};
 use crate::hal::vault::{ec, driver, mask};
 
 static BLD_FAN_CLAMP_RPM: AtomicU16 = AtomicU16::new(0);
+
+/// Live state of the ITE PMC2 dual-threshold charge controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pmc2ChargeStatus {
+    pub enabled: bool,
+    pub t1: u8,
+    pub t2: u8,
+}
+
+impl Pmc2ChargeStatus {
+    pub fn effective_limit(&self) -> u8 {
+        if self.enabled { self.t2 } else { 100 }
+    }
+
+    pub fn effective_limit_system(&self) -> u8 {
+        let ec_limit = self.effective_limit();
+        match crate::system::battery_capacity::get_capacity_basis() {
+            Some(basis) if basis.needs_translation() => basis.ec_limit_to_system(ec_limit),
+            _ => ec_limit,
+        }
+    }
+
+    pub fn t1_system(&self) -> u8 {
+        match crate::system::battery_capacity::get_capacity_basis() {
+            Some(basis) if basis.needs_translation() => basis.ec_limit_to_system(self.t1),
+            _ => self.t1,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BldFanControlMode {
@@ -818,14 +848,24 @@ impl BldDriverManager {
             initialized: AtomicBool::new(true),
         };
 
-        // 1. EC hardware identification & unlock (0x2000 -> 0x55 => 0x1060 |= 0x80)
-        mgr.hardware_ec_init();
+        // Xingyao 14 only needs the Ring0 port bridge for ITE PMC2 (0x68/0x6C).
+        // Skip Baolongda-specific EC RAM unlock and the BLD fan-override mailbox on that platform.
+        let is_ite_pmc2_target = crate::hal::declarative::load_matched_manifest()
+            .map(|m| m.capabilities.battery_limit_mode.as_deref() == Some("ite_pmc2"))
+            .unwrap_or(false);
 
-        // 2. Disarm official Mechrevo Control Center MaxFanSpeed override lock if engaged (WMI MIFS Method 47)
-        // Spawn asynchronously so any ACPI/WMI delay never blocks low-level driver initialization
-        std::thread::spawn(|| {
-            let _ = crate::hal::declarative::invoke_raw_mailbox(&[0, 251, 0, 47, 0]);
-        });
+        if !is_ite_pmc2_target {
+            // 1. EC hardware identification & unlock (0x2000 -> 0x55 => 0x1060 |= 0x80)
+            mgr.hardware_ec_init();
+
+            // 2. Disarm official Mechrevo Control Center MaxFanSpeed override lock if engaged (WMI MIFS Method 47)
+            // Spawn asynchronously so any ACPI/WMI delay never blocks low-level driver initialization
+            std::thread::spawn(|| {
+                let _ = crate::hal::declarative::invoke_raw_mailbox(&[0, 251, 0, 47, 0]);
+            });
+        } else {
+            crate::log_info!("BLD_DRV", "ITE PMC2 target detected: Ring0 port bridge active, Baolongda EC init skipped.");
+        }
 
         crate::log_info!("BLD_DRV", "Baolongda hardware driver initialized successfully and port active.");
 
@@ -843,6 +883,135 @@ impl BldDriverManager {
         } else {
             None
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // ITE IT5571 PMC2 transport (P916F-STX battery charge thresholds)
+    // DATA = 0x68, COMMAND/STATUS = 0x6C
+    // bit0 = OBF (response ready), bit1 = IBF (host must wait before writing)
+    // Every transaction answers exactly one byte; it must always be consumed.
+    // Restored from commit 601d8e8 (ITE PMC2 dual-threshold support on Xingyao 14).
+    // ---------------------------------------------------------------------
+    const PMC2_IBF: u8 = 0x02;
+    const PMC2_OBF: u8 = 0x01;
+    const PMC2_TIMEOUT_MS: u64 = 50;
+
+    fn pmc2_wait_ibf_clear(&self) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(Self::PMC2_TIMEOUT_MS);
+        loop {
+            if let Some(status) = self.read_port(driver::PORT_PMC2_STATUS) {
+                if status & Self::PMC2_IBF == 0 {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn pmc2_wait_response(&self) -> Option<u8> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(Self::PMC2_TIMEOUT_MS);
+        loop {
+            if let Some(status) = self.read_port(driver::PORT_PMC2_STATUS) {
+                if status & Self::PMC2_OBF != 0 {
+                    return self.read_port(driver::PORT_PMC2_DATA);
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Raw PMC2 transaction: command byte -> 0x6C, data byte -> 0x68, one response byte <- 0x68.
+    pub fn pmc2_transaction(&self, command: u8, data: u8) -> Result<u8, String> {
+        let _lock = self.io_lock.lock();
+
+        if !self.pmc2_wait_ibf_clear() {
+            return Err("ITE PMC2 busy: IBF never cleared".to_string());
+        }
+        if !self.write_port(driver::PORT_PMC2_STATUS, command) {
+            return Err(format!("ITE PMC2 failed to write command 0x{:02X}", command));
+        }
+        if !self.pmc2_wait_ibf_clear() {
+            return Err("ITE PMC2 busy after command write".to_string());
+        }
+        if !self.write_port(driver::PORT_PMC2_DATA, data) {
+            return Err(format!("ITE PMC2 failed to write data 0x{:02X}", data));
+        }
+        self.pmc2_wait_response()
+            .ok_or_else(|| format!("ITE PMC2 no response for 0x{:02X} 0x{:02X}", command, data))
+    }
+
+    /// Read live enable bit and both thresholds (F1 12/13/14).
+    pub fn pmc2_read_status(&self) -> Result<Pmc2ChargeStatus, String> {
+        let enabled = self.pmc2_transaction(0xF1, 0x12)? != 0;
+        let t1 = self.pmc2_transaction(0xF1, 0x13)?;
+        let t2 = self.pmc2_transaction(0xF1, 0x14)?;
+        Ok(Pmc2ChargeStatus { enabled, t1, t2 })
+    }
+
+    fn pmc2_write_pair(&self, t1: u8, t2: u8) -> Result<Pmc2ChargeStatus, String> {
+        self.pmc2_transaction(0xF2, t1)?;
+        self.pmc2_transaction(0xF3, t2)?;
+        self.pmc2_transaction(0xF1, 0x11)?;
+
+        let status = self.pmc2_read_status()?;
+        if !status.enabled || status.t1 != t1 || status.t2 != t2 {
+            crate::log_warn!(
+                "PMC2",
+                "Charge-limit readback mismatch: got enabled={} t1={} t2={}, expected enabled=true t1={} t2={}",
+                status.enabled, status.t1, status.t2, t1, t2
+            );
+        }
+        Ok(status)
+    }
+
+    /// Write a single ceiling limit (tested 601d8e8 behavior) with stock 5% hysteresis.
+    pub fn pmc2_apply_charge_limit(&self, limit: u8) -> Result<Pmc2ChargeStatus, String> {
+        if limit > 100 {
+            return Err(format!("Charge limit out of range: {} (expected 0..100)", limit));
+        }
+
+        let (t1, t2) = if limit >= 95 {
+            // Full-charge window (100/100), matching the tested Dec 3 behavior.
+            (100u8, 100u8)
+        } else {
+            let ec_limit = match crate::system::battery_capacity::get_capacity_basis() {
+                Some(basis) if basis.needs_translation() => {
+                    let translated = basis.system_limit_to_ec(limit);
+                    crate::log_info!(
+                        "PMC2",
+                        "Charge limit basis translation: system {}% -> EC {}% (designed={}mWh, full={}mWh)",
+                        limit, translated, basis.designed_mwh, basis.full_charged_mwh
+                    );
+                    translated.min(100)
+                }
+                _ => limit,
+            };
+            (ec_limit.saturating_sub(5).max(1), ec_limit)
+        };
+
+        self.pmc2_write_pair(t1, t2)
+    }
+
+    /// Write an explicit dual-threshold window (start = T1 resume, stop = T2 cutoff) and enable it.
+    pub fn pmc2_apply_charge_window(&self, start: u8, stop: u8) -> Result<Pmc2ChargeStatus, String> {
+        if !(1..=100).contains(&start) || !(1..=100).contains(&stop) || start >= stop {
+            return Err(format!("Invalid charge window: start={} stop={}", start, stop));
+        }
+        let (t1_ec, t2_ec) = match crate::system::battery_capacity::get_capacity_basis() {
+            Some(basis) if basis.needs_translation() => (
+                basis.system_limit_to_ec(start).min(99),
+                basis.system_limit_to_ec(stop).clamp(2, 100),
+            ),
+            _ => (start, stop),
+        };
+        let t1 = t1_ec.min(t2_ec.saturating_sub(1));
+        self.pmc2_write_pair(t1, t2_ec)
     }
 
     pub fn write_ec_ram(&self, address: u16, data: u8) -> bool {
