@@ -1,15 +1,27 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Zap, Battery, Plug, ShieldCheck, Globe, Ban, Lock, Clock, Moon, Snowflake, Info } from 'lucide-react';
-import { RevBadge, RevSwitch } from './ui';
+import { RevBadge, RevButton, RevSwitch } from './ui';
 import { trText, useI18n } from '../i18n/I18nContext';
+
+/** Charge window in percent: charging resumes at `start` and is cut off at `stop`. */
+interface ChargeThresholds {
+  start: number;
+  stop: number;
+}
+
+type ThresholdField = 'start' | 'stop';
+type ThresholdDraft = Record<ThresholdField, string>;
 
 interface PowerSettingsInfo {
   battery_percent: number;
   is_ac_online: boolean;
   is_charging?: boolean;
-  battery_mode: string; // "long_life" (100) | "balance" (80) | "station" (60)
+  battery_mode: string; // "long_life" (100) | "balance" (80) | "station" (60) | "custom"
   battery_limit: number;
+  battery_charge_start?: number;
+  battery_thresholds_supported?: boolean;
+  battery_custom?: ChargeThresholds; // saved custom charge window
   battery_hardware_limit_enabled: boolean;
   usb_charge_enabled: boolean;
   ac_recovery_enabled: boolean;
@@ -26,8 +38,63 @@ interface PowerSettingsInfo {
   sleep_auto_office: boolean;
 }
 
+const DEFAULT_CUSTOM_WINDOW: ChargeThresholds = { start: 40, stop: 70 };
+
+function toCustomDraft(window: ChargeThresholds): ThresholdDraft {
+  return { start: String(window.start), stop: String(window.stop) };
+}
+
+interface BatteryThresholdEditorProps {
+  draft: ThresholdDraft;
+  startLabel: string;
+  stopLabel: string;
+  saveText: string;
+  hint: string;
+  disabled: boolean;
+  saving: boolean;
+  onFieldChange: (field: ThresholdField, value: string) => void;
+  onSave: () => void;
+  registerInput: (field: ThresholdField, input: HTMLInputElement | null) => void;
+}
+
+/** Custom charge window editor: [xx]% 开始充电  [xx]% 停止充电  [保存]. Clicks never select the card behind it. */
+const BatteryThresholdEditor: React.FC<BatteryThresholdEditorProps> = ({
+  draft, startLabel, stopLabel, saveText, hint, disabled, saving, onFieldChange, onSave, registerInput,
+}) => {
+  const field = (name: ThresholdField, label: string) => (
+    <label className="battery-threshold-field" title={hint}>
+      <input
+        ref={(input) => registerInput(name, input)}
+        className="battery-threshold-input"
+        type="number"
+        min={1}
+        max={100}
+        step={1}
+        inputMode="numeric"
+        value={draft[name]}
+        disabled={disabled}
+        aria-label={`${label} %`}
+        onChange={(e) => onFieldChange(name, e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+      />
+      <span className="battery-threshold-unit">%</span>
+      <span>{label}</span>
+    </label>
+  );
+
+  return (
+    <div className="battery-threshold-editor" onClick={(e) => e.stopPropagation()}>
+      {field('start', startLabel)}
+      {field('stop', stopLabel)}
+      <RevButton size="sm" variant="outline" loading={saving} disabled={disabled || saving} title={hint} onClick={onSave}>
+        {saveText}
+      </RevButton>
+    </div>
+  );
+};
+
 export const PowerTuningView: React.FC = () => {
-  useI18n();
+  const { i18n } = useI18n();
   const [powerInfo, setPowerInfo] = useState<PowerSettingsInfo>({
     battery_percent: 100,
     is_ac_online: true,
@@ -69,8 +136,81 @@ export const PowerTuningView: React.FC = () => {
     return () => { disposed = true; clearInterval(timer); };
   }, []);
 
+  // Custom charge window draft, written to the EC on Save.
+  const [customDraft, setCustomDraft] = useState<ThresholdDraft>(() => toCustomDraft(DEFAULT_CUSTOM_WINDOW));
+  const [savingThresholds, setSavingThresholds] = useState(false);
+  const [thresholdFeedback, setThresholdFeedback] = useState<{ text: string; error: boolean } | null>(null);
+  const thresholdInputs = useRef<Record<ThresholdField, HTMLInputElement | null>>({ start: null, stop: null });
+  const reportedCustom = JSON.stringify(powerInfo.battery_custom ?? null);
+  // Only an explicit "no" from the host disables the editor; older hosts simply omit the flag.
+  const thresholdsUnsupported = powerInfo.battery_thresholds_supported === false;
+
+  useEffect(() => {
+    // Follow the saved custom window reported by the host, but never overwrite a field being typed in.
+    setCustomDraft((prev) => {
+      const next = toCustomDraft(powerInfo.battery_custom ?? DEFAULT_CUSTOM_WINDOW);
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      (['start', 'stop'] as const).forEach((field) => {
+        if (active && active === thresholdInputs.current[field]) next[field] = prev[field];
+      });
+      return next.start === prev.start && next.stop === prev.stop ? prev : next;
+    });
+    // Re-sync only when the reported custom window changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reportedCustom]);
+
+  const handleThresholdFieldChange = (field: ThresholdField, value: string) => {
+    setCustomDraft((prev) => ({ ...prev, [field]: value }));
+  };
+
+  const registerThresholdInput = (field: ThresholdField, input: HTMLInputElement | null) => {
+    thresholdInputs.current[field] = input;
+  };
+
+  const handleSaveBatteryThresholds = async () => {
+    if (loading || savingThresholds || busy.current) return;
+    if (thresholdsUnsupported) {
+      setThresholdFeedback({ text: i18n.power.bat_threshold_unsupported, error: true });
+      return;
+    }
+    const fail = (text: string) => setThresholdFeedback({ text, error: true });
+    const start = Number(customDraft.start);
+    const stop = Number(customDraft.stop);
+    if (
+      customDraft.start.trim() === '' || customDraft.stop.trim() === '' ||
+      !Number.isInteger(start) || !Number.isInteger(stop) ||
+      start < 1 || start > 100 || stop < 1 || stop > 100 || start >= stop
+    ) {
+      fail(i18n.power.bat_threshold_invalid);
+      return;
+    }
+
+    // Hold off background polls so an older in-flight poll cannot overwrite the write result.
+    busy.current = true;
+    revision.current += 1;
+    setThresholdFeedback(null);
+    setSavingThresholds(true);
+    try {
+      const res = await invoke<PowerSettingsInfo>('set_battery_charge_thresholds', { start, stop });
+      if (res) setPowerInfo(res);
+      setThresholdFeedback({
+        text: `${i18n.power.bat_threshold_saved}${i18n.power.bat_charge_start_label} ${start}% / ${i18n.power.bat_charge_stop_label} ${stop}%`,
+        error: false,
+      });
+    } catch (e) {
+      fail(i18n.power.bat_threshold_write_failed + String(e));
+    } finally {
+      busy.current = false;
+      setSavingThresholds(false);
+    }
+  };
+
   const handleSelectBatteryMode = async (mode: string) => {
-    if (loading) return;
+    if (loading || savingThresholds || busy.current) return;
+    if (mode === 'custom' && thresholdsUnsupported) {
+      setThresholdFeedback({ text: i18n.power.bat_threshold_unsupported, error: true });
+      return;
+    }
     setLoading(true);
     setPowerInfo((prev) => ({ ...prev, battery_mode: mode }));
     try {
@@ -474,7 +614,7 @@ export const PowerTuningView: React.FC = () => {
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: '14px', alignItems: 'center' }}>
-          {/* Left: 3 Radio Modes with Exact OEM Copy */}
+          {/* Left: 3 preset Radio Modes with Exact OEM Copy + Custom Charge Limit */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
             {/* Mode 1: 长效模式 */}
             <div
@@ -522,6 +662,42 @@ export const PowerTuningView: React.FC = () => {
                 </div>
                 <div style={{ fontSize: '9.5px', color: 'var(--text-dim)', lineHeight: '1.35', marginTop: '1px' }}> {trText('如果很容易接续适配器工作，无携带电脑外出工作的需求，强烈建议使用此模式，延长电池的寿命。')} </div>
               </div>
+            </div>
+
+            {/* Mode 4: 自定义模式 (custom charge limit) */}
+            <div
+              onClick={() => handleSelectBatteryMode('custom')}
+              className={`battery-mode-card battery-mode-custom ${powerInfo.battery_mode === 'custom' ? 'active' : ''}`}
+            >
+              <div className="battery-mode-radio-circle">
+                {powerInfo.battery_mode === 'custom' && <div className="battery-mode-radio-dot" />}
+              </div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ fontSize: '11.5px', fontWeight: 700, color: 'var(--text-primary)' }}>{i18n.power.bat_custom_mode}</span>
+                </div>
+                <div style={{ fontSize: '9.5px', color: 'var(--text-dim)', lineHeight: '1.35', marginTop: '1px' }}>{i18n.power.bat_custom_desc}</div>
+                <BatteryThresholdEditor
+                  draft={customDraft}
+                  startLabel={i18n.power.bat_charge_start_label}
+                  stopLabel={i18n.power.bat_charge_stop_label}
+                  saveText={i18n.power.bat_threshold_save}
+                  hint={thresholdsUnsupported ? i18n.power.bat_threshold_unsupported : i18n.power.bat_threshold_hint}
+                  disabled={thresholdsUnsupported}
+                  saving={savingThresholds}
+                  onFieldChange={handleThresholdFieldChange}
+                  onSave={handleSaveBatteryThresholds}
+                  registerInput={registerThresholdInput}
+                />
+              </div>
+            </div>
+
+            {/* Always rendered so the cards below/beside it do not jump when a message appears. */}
+            <div
+              role={thresholdFeedback ? (thresholdFeedback.error ? 'alert' : 'status') : undefined}
+              className={`battery-threshold-feedback${thresholdFeedback ? (thresholdFeedback.error ? ' err' : ' ok') : ''}`}
+            >
+              {thresholdFeedback?.text}
             </div>
           </div>
 

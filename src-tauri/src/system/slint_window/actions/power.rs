@@ -65,17 +65,12 @@ pub fn handle(action: &str, val: &serde_json::Value, app: Option<&AppHandle>) ->
         }
         "select_battery_mode" => {
             if let Some(mode) = val.get("mode").and_then(|v| v.as_str()) {
-                let limit = match mode {
-                    "long_life" => 100,
-                    "station" => 60,
-                    _ => 80,
-                };
+                // Preset modes apply their factory window; "custom" re-applies the saved custom window.
                 let mut cfg = crate::system::config::load_config();
-                cfg.battery_mode = mode.to_string();
-                cfg.battery_limit = limit;
+                let window = crate::system::power::battery::select_mode(&mut cfg, mode);
                 let _ = crate::system::config::save_config(&cfg);
                 let ec = crate::driver::ec_bridge::get_global_ec();
-                ec.lock().apply_battery_limit_with_override(limit, cfg.battery_hardware_limit_enabled);
+                ec.lock().apply_battery_thresholds(window.start, window.stop, cfg.battery_hardware_limit_enabled);
                 sync_slint_power_state();
             }
             true
@@ -172,7 +167,7 @@ pub fn handle(action: &str, val: &serde_json::Value, app: Option<&AppHandle>) ->
                     let _ = crate::commands::hardware_cmd::set_battery_limit(limit_u8, state);
                 } else {
                     let mut cfg = crate::system::config::load_config();
-                    cfg.battery_limit = limit_u8;
+                    crate::system::power::battery::set_active_stop(&mut cfg, limit_u8);
                     let _ = crate::system::config::save_config(&cfg);
                     let ec = crate::driver::ec_bridge::get_global_ec();
                     ec.lock().apply_battery_limit_with_override(limit_u8, cfg.battery_hardware_limit_enabled);

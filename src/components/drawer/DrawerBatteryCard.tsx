@@ -17,19 +17,24 @@ export const DrawerBatteryCard: React.FC<DrawerBatteryCardProps> = ({
   onExpandDashboard: _onExpandDashboard,
 }) => {
   useI18n();
+  // Mode reported by the host is authoritative (a custom window may stop at 60/80/100 too);
+  // fall back to the bare limit only when an older host omits battery_mode.
+  const modeLabel = status.battery_mode === 'custom'
+    ? trText('自定义模式')
+    : status.battery_mode === 'station' || (!status.battery_mode && status.battery_limit === 60)
+    ? trText('工作站模式')
+    : status.battery_mode === 'balance' || (!status.battery_mode && status.battery_limit === 80)
+    ? trText('平衡模式')
+    : trText('长效模式');
+  const isPresetActive = (mode: 'station' | 'balance' | 'long_life', stop: number) =>
+    status.battery_mode ? status.battery_mode === mode : status.battery_limit === stop;
   return (
     <div className="m-card">
       <div className="m-card-header">
         <div className="m-header-left">
           <Battery size={13} style={{ color: 'var(--theme-bat)' }} />
           <span>{trText('电池健康:')}</span>
-          <span style={{ color: 'var(--theme-bat)', fontWeight: 700 }}>
-            {status.battery_limit === 60
-              ? trText('工作站模式')
-              : status.battery_limit === 80
-              ? trText('平衡模式')
-              : trText('长效模式')}
-          </span>
+          <span style={{ color: 'var(--theme-bat)', fontWeight: 700 }}>{modeLabel}</span>
         </div>
         <div className="m-header-right" style={{ color: 'var(--theme-bat)', display: 'flex', alignItems: 'center', gap: '4px' }}>
           <span style={{ width: '4px', height: '4px', borderRadius: '50%', background: status.is_dc_online ? '#34d399' : '#fbbf24' }} />
@@ -41,7 +46,7 @@ export const DrawerBatteryCard: React.FC<DrawerBatteryCardProps> = ({
         <button
           className="m-btn-bat"
           style={
-            status.battery_limit === 60
+            isPresetActive('station', 60)
               ? {
                 background: 'var(--theme-bat-dim)',
                 borderColor: 'var(--theme-bat-border)',
@@ -58,7 +63,7 @@ export const DrawerBatteryCard: React.FC<DrawerBatteryCardProps> = ({
         <button
           className="m-btn-bat"
           style={
-            status.battery_limit === 80
+            isPresetActive('balance', 80)
               ? {
                 background: 'var(--theme-bat-dim)',
                 borderColor: 'var(--theme-bat-border)',
@@ -75,7 +80,7 @@ export const DrawerBatteryCard: React.FC<DrawerBatteryCardProps> = ({
         <button
           className="m-btn-bat"
           style={
-            status.battery_limit === 100
+            isPresetActive('long_life', 100)
               ? {
                 background: 'var(--theme-bat-dim)',
                 borderColor: 'var(--theme-bat-border)',

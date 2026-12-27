@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { create, act } from 'react-test-renderer';
+import zh from '../locales/zh-CN.json' with { type: 'json' };
 import { componentLoader } from './componentLoader.mjs';
 
 const initial = { battery_percent: 75, is_ac_online: true, battery_mode: 'balance', battery_limit: 80 };
@@ -14,9 +15,11 @@ function fixture(t) {
       requests.push({ command, args, resolve, reject });
     }) };
     if (name === 'lucide-react') return new Proxy({}, { get: () => () => null });
+    if (name === '../i18n/I18nContext') return { trText: (text) => text, useI18n: () => ({ i18n: zh }) };
     if (name === './ui') return {
       RevBadge: ({ children }) => React.createElement('span', null, children),
       RevSwitch: ({ checked, onChange }) => React.createElement('input', { type: 'checkbox', checked, onChange }),
+      RevButton: ({ children, disabled, loading, onClick }) => React.createElement('button', { disabled: disabled || loading, onClick }, children),
     };
     throw new Error(`Unexpected import: ${name}`);
   }, { console: { ...console, error() {} },
@@ -26,8 +29,11 @@ function fixture(t) {
   let tree;
   act(() => { tree = create(React.createElement(PowerTuningView)); });
   t.after(() => act(() => tree.unmount()));
+  // Eight sleep/auto-office checkboxes precede the three power-option switches; the custom
+  // charge-limit card adds number inputs, so filter by type="checkbox" before indexing.
+  const optionSwitch = (index) => tree.root.findAllByType('input').filter((el) => el.props.type === 'checkbox')[8 + index];
   const state = {
-    requests, timers,
+    requests, timers, optionSwitch,
     get root() { return tree.root; },
     button(mode) { return tree.root.findAll((element) => typeof element.type === 'string' && element.props.className?.includes(`battery-mode-${mode}`))[0]; },
     active(mode) { return state.button(mode).props.className.split(/\s+/).includes('active'); },
@@ -52,7 +58,7 @@ test('power options keep their IPC arguments and ignore duplicate switch events'
       .map((option) => ['set_power_option', { option, enable: true }, option === 'high_perf' ? 'high_perf_scheme' : `${option}_enabled`]),
   ];
   for (const [index, [command, args, key]] of cases.entries()) {
-    const toggle = state.root.findAllByType('input')[index + 8];
+    const toggle = state.optionSwitch(index);
     assert.equal(toggle.props.checked, false);
     const before = state.requests.length;
     act(() => { toggle.props.onChange(); toggle.props.onChange(); });
@@ -60,12 +66,12 @@ test('power options keep their IPC arguments and ignore duplicate switch events'
     const request = state.requests.at(-1);
     assert.equal(request.command, command);
     assert.deepEqual({ ...request.args }, args);
-    assert.equal(state.root.findAllByType('input')[index + 8].props.checked, false);
+    assert.equal(state.optionSwitch(index).props.checked, false);
     await state.complete(request, { ...values, [key]: true });
-    assert.equal(state.root.findAllByType('input')[index + 8].props.checked, true);
+    assert.equal(state.optionSwitch(index).props.checked, true);
   }
-  act(() => { state.root.findAllByType('input').at(-1).props.onChange(); });
+  act(() => { state.optionSwitch(2).props.onChange(); });
   await state.complete(state.requests.at(-1), 'power option failed', true);
-  assert.equal(state.root.findAllByType('input').at(-1).props.checked, true);
+  assert.equal(state.optionSwitch(2).props.checked, true);
   assert.match(state.root.findByProps({ role: 'alert' }).children.join(''), /power option failed/);
 });

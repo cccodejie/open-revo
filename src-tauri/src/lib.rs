@@ -694,6 +694,7 @@ pub fn run_tauri_runtime() {
             commands::hardware_cmd::set_cpu_safety_guard,
             commands::hardware_cmd::get_power_settings,
             commands::hardware_cmd::set_battery_mode,
+            commands::hardware_cmd::set_battery_charge_thresholds,
             commands::hardware_cmd::set_battery_hardware_limit,
             commands::hardware_cmd::set_power_option,
             commands::hardware_cmd::set_sleep_guard_option,

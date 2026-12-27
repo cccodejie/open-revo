@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use crate::driver::wmi_ec;
+use crate::system::power::battery::{self, ChargeThresholds};
 use crate::system::process;
 
 #[derive(Clone, Debug)]
@@ -10,6 +11,10 @@ pub struct HardwareStateCache {
     pub power_mode: u8,
     pub fan_boost: bool,
     pub battery_limit: u8,
+    /// Level (%) at which the EC resumes charging for `battery_limit`.
+    pub battery_charge_start: u8,
+    /// The active window is a user-saved one, so the poller reads it back verbatim.
+    pub battery_window_custom: bool,
     pub cpu_fan_rpm: u16,
     pub gpu_fan_rpm: u16,
     pub cpu_temp: i32,
@@ -25,6 +30,8 @@ impl Default for HardwareStateCache {
             power_mode: 2, // Default UI mode: 2 (Gaming / Balance)
             fan_boost: false,
             battery_limit: 80,
+            battery_charge_start: battery::stock_start(80),
+            battery_window_custom: false,
             cpu_fan_rpm: 0,
             gpu_fan_rpm: 0,
             cpu_temp: 45,
@@ -33,6 +40,51 @@ impl Default for HardwareStateCache {
             battery_limit_cooldown_until: Instant::now(),
         }
     }
+}
+
+/// Whether this machine exposes the EC charge-window registers directly.
+///
+/// Anywhere else a charge window degrades to the nearest health preset through
+/// the HAL, so the UI must not promise a custom resume level.
+pub fn exposes_charge_window() -> bool {
+    wmi_ec::is_acpi_driver_available()
+        || crate::hal::platform_probe::is_tongfang_family()
+        || crate::hal::declarative::load_matched_manifest()
+            .map(|m| m.channels.values().any(|c| matches!(c, crate::hal::declarative::model_manifest::ChannelDef::AcpiIoctl { .. })))
+            .unwrap_or(false)
+}
+
+/// Fold the polled charge-limit registers into the window the hardware enforces.
+///
+/// Bit 7 of the upper register flags "limit reached"; the remaining bits are the
+/// stop level. Factory windows keep the legacy mode-code-first mapping, while a
+/// window the user saved through `set_battery_charge_thresholds` is read back
+/// verbatim so a custom stop level is never snapped onto the nearest preset.
+/// Returns `(stop, start)`; `start` is `None` when the lower register says
+/// nothing usable, and the whole result is `None` when neither register does.
+fn read_battery_window(mode_byte: u8, raw_stop: u8, raw_start: u8, custom: bool) -> Option<(u8, Option<u8>)> {
+    let stop = raw_stop & 0x7F;
+    if custom {
+        if !(1..=100).contains(&stop) {
+            return None;
+        }
+        let start = ((1..=stop).contains(&raw_start)).then_some(raw_start);
+        return Some((stop, start));
+    }
+
+    let clean_mode = mode_byte & !wmi_ec::TOUCHPAD_BITMASK; // Mask out touchpad enable bit (0x08)
+    let stop = if clean_mode == 0x21 || (clean_mode & 0xF0) == 0x20 || (stop <= 65 && stop > 0) {
+        60
+    } else if clean_mode == 0x11 || (clean_mode & 0xF0) == 0x10 || (stop <= 85 && stop > 65) {
+        80
+    } else if clean_mode == 0x01 || stop >= 95 || (clean_mode == 0 && stop == 0) {
+        100
+    } else if stop > 0 && stop <= 100 {
+        stop
+    } else {
+        return None;
+    };
+    Some((stop, Some(battery::stock_start(stop))))
 }
 
 pub struct EcBridge {
@@ -64,7 +116,10 @@ impl EcBridge {
         } else {
             false
         };
-        initial_cache.battery_limit = initial_cfg.battery_limit;
+        let window = battery::active(&initial_cfg);
+        initial_cache.battery_limit = window.stop;
+        initial_cache.battery_charge_start = window.start;
+        initial_cache.battery_window_custom = !battery::is_factory_window(window);
         // 5 second cooldown on boot so poller never overrides initial configuration during bootup
         initial_cache.power_mode_cooldown_until = Instant::now() + Duration::from_secs(5);
         initial_cache.fan_boost_cooldown_until = Instant::now() + Duration::from_secs(5);
@@ -84,15 +139,17 @@ impl EcBridge {
                 return;
             }
 
+            // Keep the original 0..=7 order untouched; appended registers go at the end.
             let register_list = [
-                wmi_ec::ADDR_SUPER_PERFORMANCE,       // Fan Boost Hardware Clamp (Bit 6: 0x40)
-                wmi_ec::ADDR_MODE_INDEX,              // Operating Mode (1: Office, 0: Balance, 2: Turbo)
-                wmi_ec::ADDR_BATTERY_PROTECTION_MODE, // Battery Mode | Touchpad mask
-                wmi_ec::ADDR_BATTERY_LIMIT_UP,        // Battery Limit Upper
-                wmi_ec::ADDR_MAIN_FAN_RPM_B1,         // CPU Fan RPM High
-                wmi_ec::ADDR_MAIN_FAN_RPM_B2,         // CPU Fan RPM Low
-                wmi_ec::ADDR_SECOND_FAN_RPM_B1,       // GPU Fan RPM High
-                wmi_ec::ADDR_SECOND_FAN_RPM_B2,       // GPU Fan RPM Low
+                wmi_ec::ADDR_SUPER_PERFORMANCE,       // 0: Fan Boost Hardware Clamp (Bit 6: 0x40)
+                wmi_ec::ADDR_MODE_INDEX,              // 1: Operating Mode (1: Office, 0: Balance, 2: Turbo)
+                wmi_ec::ADDR_BATTERY_PROTECTION_MODE, // 2: Battery Mode | Touchpad mask
+                wmi_ec::ADDR_BATTERY_LIMIT_UP,        // 3: Battery Limit Upper
+                wmi_ec::ADDR_MAIN_FAN_RPM_B1,         // 4: CPU Fan RPM High
+                wmi_ec::ADDR_MAIN_FAN_RPM_B2,         // 5: CPU Fan RPM Low
+                wmi_ec::ADDR_SECOND_FAN_RPM_B1,       // 6: GPU Fan RPM High
+                wmi_ec::ADDR_SECOND_FAN_RPM_B2,       // 7: GPU Fan RPM Low
+                wmi_ec::ADDR_BATTERY_LIMIT_DOWN,      // 8: Battery Limit Lower (charge resume level)
             ];
 
             loop {
@@ -118,11 +175,11 @@ impl EcBridge {
                 }
 
                 if let Some(bytes) = wmi_ec::wmi_batch_read_ec(&register_list) {
-                    if bytes.len() == 8 {
+                    if bytes.len() == 9 {
                         let raw_fan_clamp = bytes[0];
                         let raw_mode = bytes[1];
                         let bat_mode_byte = bytes[2];
-                        let battery_up = bytes[3] & 0x7F; // Bit 7 signals that the charge limit was reached.
+                        let battery_down = bytes[8];
                         let cpu_rpm_high = bytes[4] as u16;
                         let cpu_rpm_low = bytes[5] as u16;
                         let gpu_rpm_high = bytes[6] as u16;
@@ -178,17 +235,18 @@ impl EcBridge {
                             }
                         }
 
-                        // 3. Battery Limit - Respect cooldown window!
+                        // 3. Battery charge window - Respect cooldown window!
                         if now >= c.battery_limit_cooldown_until {
-                            let clean_mode = bat_mode_byte & !0x08; // Mask out touchpad enable bit (0x08)
-                            if clean_mode == 0x21 || (clean_mode & 0xF0) == 0x20 || (battery_up <= 65 && battery_up > 0) {
-                                c.battery_limit = 60;
-                            } else if clean_mode == 0x11 || (clean_mode & 0xF0) == 0x10 || (battery_up <= 85 && battery_up > 65) {
-                                c.battery_limit = 80;
-                            } else if clean_mode == 0x01 || battery_up >= 95 || (clean_mode == 0 && battery_up == 0) {
-                                c.battery_limit = 100;
-                            } else if battery_up > 0 && battery_up <= 100 {
-                                c.battery_limit = battery_up;
+                            if let Some((stop, start)) = read_battery_window(bat_mode_byte, bytes[3], battery_down, c.battery_window_custom) {
+                                // A lower register that reports nothing usable must not erase the level we wrote.
+                                let start = start.unwrap_or_else(|| match c.battery_charge_start {
+                                    s if (1..=stop).contains(&s) => s,
+                                    _ => battery::stock_start(stop),
+                                });
+                                // Back on a factory window (OEM console, Fn hotkey, EC reset): leave verbatim mode.
+                                c.battery_window_custom &= !battery::is_factory_window(ChargeThresholds { start, stop });
+                                c.battery_limit = stop;
+                                c.battery_charge_start = start;
                             }
                         }
 
@@ -382,6 +440,12 @@ impl EcBridge {
         self.cache.lock().battery_limit
     }
 
+    /// Both ends of the charge window in one go, so callers never mix two polls.
+    pub fn get_battery_window(&self) -> ChargeThresholds {
+        let c = self.cache.lock();
+        ChargeThresholds { start: c.battery_charge_start, stop: c.battery_limit }
+    }
+
     pub fn set_battery_limit(&self, limit: u8) {
         let cfg = crate::system::config::load_config();
         self.apply_battery_limit_with_override(limit, cfg.battery_hardware_limit_enabled);
@@ -389,58 +453,56 @@ impl EcBridge {
 
     pub fn set_battery_hardware_limit_override(&self, hardware_override: bool) {
         let cfg = crate::system::config::load_config();
-        self.apply_battery_limit_with_override(cfg.battery_limit, hardware_override);
+        let window = battery::active(&cfg);
+        self.apply_battery_thresholds(window.start, window.stop, hardware_override);
     }
 
+    /// Cut charging off at `limit`, resuming it with the stock 5% hysteresis.
     pub fn apply_battery_limit_with_override(&self, limit: u8, hardware_override: bool) {
+        self.apply_battery_thresholds(battery::stock_start(limit), limit, hardware_override);
+    }
+
+    /// Write a full charge window: the EC resumes charging at `start` and cuts off at `stop`.
+    pub fn apply_battery_thresholds(&self, start: u8, stop: u8, hardware_override: bool) {
         {
             let mut c = self.cache.lock();
-            c.battery_limit = limit;
+            c.battery_limit = stop;
+            c.battery_charge_start = start;
+            c.battery_window_custom = !battery::is_factory_window(ChargeThresholds { start, stop });
             c.battery_limit_cooldown_until = Instant::now() + Duration::from_secs(5);
         }
 
         thread::spawn(move || {
-            let is_tongfang_hardware = crate::driver::wmi_ec::is_acpi_driver_available()
-                || crate::hal::platform_probe::is_tongfang_family()
-                || crate::hal::declarative::load_matched_manifest()
-                    .map(|m| m.channels.values().any(|c| matches!(c, crate::hal::declarative::model_manifest::ChannelDef::AcpiIoctl { .. })))
-                    .unwrap_or(false);
-
-            if !is_tongfang_hardware {
-                let health_mode = if limit >= 95 {
-                    crate::hal::BatteryHealthMode::LongLife
-                } else if limit <= 65 {
-                    crate::hal::BatteryHealthMode::Station
-                } else {
-                    crate::hal::BatteryHealthMode::Balance
+            if !exposes_charge_window() {
+                // Preset-only platforms: the HAL knows the three health modes and nothing finer.
+                let health_mode = match battery::mode_for_stop(stop) {
+                    "long_life" => crate::hal::BatteryHealthMode::LongLife,
+                    "station" => crate::hal::BatteryHealthMode::Station,
+                    _ => crate::hal::BatteryHealthMode::Balance,
                 };
                 let hal = crate::hal::get_hardware_driver();
                 let _ = hal.set_battery_health(health_mode);
                 return;
             }
 
-            let mode_code = if limit >= 95 {
-                wmi_ec::BATTERY_MODE_LONGLIFE
-            } else if limit <= 65 {
-                wmi_ec::BATTERY_MODE_STATION
-            } else {
-                wmi_ec::BATTERY_MODE_BALANCE
+            let mode_code = match battery::mode_for_stop(stop) {
+                "long_life" => wmi_ec::BATTERY_MODE_LONGLIFE,
+                "station" => wmi_ec::BATTERY_MODE_STATION,
+                _ => wmi_ec::BATTERY_MODE_BALANCE,
             };
-
-            let down_limit = if limit > 5 { limit - 5 } else { limit };
 
             // 0. Auto-restore platform ID: only restore factory platform ID when limit is fully disabled (>= 95)
             let is_declarative = crate::hal::declarative::load_matched_manifest().is_some();
-            if !is_declarative && limit >= 95 {
+            if !is_declarative && stop >= 95 {
                 let cur_id = wmi_ec::wmi_read_ec(wmi_ec::ADDR_PLATFORM_REAL_ID).unwrap_or(0x07);
                 let restore_id = if cur_id == 0x04 || cur_id == 0x05 { 0x07 } else { cur_id };
                 wmi_ec::wmi_write_ec(wmi_ec::ADDR_PLATFORM_REAL_ID, restore_id);
                 wmi_ec::wmi_write_ec(wmi_ec::ADDR_BATTERY_PLATFORM_OVERRIDE, wmi_ec::BATTERY_OVERRIDE_RESET_VALUE);
             }
 
-            // 1. First write cut-off thresholds (Upper, Lower)
-            wmi_ec::wmi_write_ec(wmi_ec::ADDR_BATTERY_LIMIT_UP, limit);
-            wmi_ec::wmi_write_ec(wmi_ec::ADDR_BATTERY_LIMIT_DOWN, down_limit);
+            // 1. First write cut-off thresholds (Upper = stop, Lower = resume)
+            wmi_ec::wmi_write_ec(wmi_ec::ADDR_BATTERY_LIMIT_UP, stop);
+            wmi_ec::wmi_write_ec(wmi_ec::ADDR_BATTERY_LIMIT_DOWN, start);
 
             // 2. Atomically update battery protection mode while strictly preserving Touchpad state bit
             let final_mode_byte = wmi_ec::wmi_modify_ec(wmi_ec::ADDR_BATTERY_PROTECTION_MODE, |cur_bat_mode| {
@@ -459,8 +521,8 @@ impl EcBridge {
 
             crate::log_info!(
                 "EC_BATTERY",
-                "Hardware battery limit applied [Platform4-REAL_ID]: limit={}%, down={}, hw_override={}, mode_byte=0x{:02X}",
-                limit, down_limit, hardware_override, final_mode_byte
+                "Hardware battery charge window applied [Platform4-REAL_ID]: stop={}%, start={}%, hw_override={}, mode_byte=0x{:02X}",
+                stop, start, hardware_override, final_mode_byte
             );
         });
     }
@@ -481,3 +543,43 @@ impl EcBridge {
 }
 
 pub type SharedEcBridge = Arc<Mutex<EcBridge>>;
+
+#[cfg(test)]
+mod battery_window_tests {
+    use super::*;
+
+    const BALANCE: u8 = 0x11;
+
+    #[test]
+    fn factory_windows_keep_the_legacy_mode_code_first_mapping() {
+        // Plain preset pairs.
+        assert_eq!(read_battery_window(0x01, 100, 95, false), Some((100, Some(95))));
+        assert_eq!(read_battery_window(BALANCE, 80, 75, false), Some((80, Some(75))));
+        assert_eq!(read_battery_window(0x21, 60, 55, false), Some((60, Some(55))));
+        // The touchpad bit shares the register and must not change the verdict.
+        assert_eq!(read_battery_window(BALANCE | wmi_ec::TOUCHPAD_BITMASK, 80, 75, false), Some((80, Some(75))));
+        // Bit 7 flags "limit reached" and is not part of the level.
+        assert_eq!(read_battery_window(BALANCE, 0x80 | 80, 75, false), Some((80, Some(75))));
+        // The mode code wins over the level, the legacy way.
+        assert_eq!(read_battery_window(0x21, 70, 65, false), Some((60, Some(55))));
+        // Level ranges decide when the mode code says nothing.
+        assert_eq!(read_battery_window(0x00, 70, 65, false), Some((80, Some(75))));
+        assert_eq!(read_battery_window(0x00, 90, 85, false), Some((90, Some(85))));
+        assert_eq!(read_battery_window(0x00, 0, 0, false), Some((100, Some(95))));
+        // Nothing usable is reported.
+        assert_eq!(read_battery_window(0x31, 0, 0, false), None);
+    }
+
+    #[test]
+    fn custom_windows_are_read_back_verbatim() {
+        // 70% would be snapped to the 80% preset by the legacy mapping.
+        assert_eq!(read_battery_window(BALANCE, 70, 40, true), Some((70, Some(40))));
+        assert_eq!(read_battery_window(0x21, 0x80 | 50, 20, true), Some((50, Some(20))));
+        // A lower register with nothing usable leaves the start to the caller.
+        assert_eq!(read_battery_window(BALANCE, 70, 0, true), Some((70, None)));
+        assert_eq!(read_battery_window(BALANCE, 70, 75, true), Some((70, None)));
+        // Neither register usable: the cached window stands.
+        assert_eq!(read_battery_window(BALANCE, 0, 40, true), None);
+        assert_eq!(read_battery_window(BALANCE, 0x7F, 40, true), None);
+    }
+}

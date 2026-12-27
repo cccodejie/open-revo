@@ -1595,6 +1595,17 @@ button {
   background-color: var(--accent-cool);
 }
 
+.battery-mode-card.battery-mode-custom.active {
+  background: var(--accent-pwr-dim);
+  border-color: var(--accent-pwr-border);
+}
+.battery-mode-card.battery-mode-custom.active .battery-mode-radio-circle {
+  border-color: var(--accent-pwr);
+}
+.battery-mode-card.battery-mode-custom.active .battery-mode-radio-dot {
+  background-color: var(--accent-pwr);
+}
+
 .battery-mode-radio-circle {
   width: 14px;
   height: 14px;
@@ -1612,6 +1623,77 @@ button {
   width: 6px;
   height: 6px;
   border-radius: 50%;
+}
+
+/* 电池健康：自定义充电限制编辑器  [xx]% 开始充电  [xx]% 停止充电  [保存] */
+.battery-threshold-editor {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 6px;
+}
+
+.battery-threshold-field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  cursor: text;
+}
+
+.battery-threshold-unit {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.battery-threshold-input {
+  width: 44px;
+  padding: 2px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-xs);
+  outline: none;
+  transition: border-color var(--transition-fast);
+}
+
+.battery-threshold-input:focus {
+  border-color: var(--border-highlight);
+}
+
+.battery-threshold-input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.battery-threshold-input::-webkit-outer-spin-button,
+.battery-threshold-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.battery-threshold-feedback {
+  min-height: 13px;
+  padding: 0 2px;
+  font-size: 9.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.battery-threshold-feedback.ok {
+  color: var(--status-ok);
+}
+
+.battery-threshold-feedback.err {
+  color: var(--status-error);
 }
 
 .battery-gauge-box {

@@ -9,6 +9,7 @@ use crate::driver::gpu_bridge::SharedGpuBridge;
 use crate::system::autostart;
 use crate::system::display;
 use crate::system::hooks;
+use crate::system::power::battery;
 use crate::system::process;
 use crate::system::service_mgr;
 use super::power_cmd::is_dc_round_plugged_in;
@@ -20,6 +21,7 @@ pub struct HardwareState {
     pub power_mode: u8,
     pub fan_boost: bool,
     pub battery_limit: u8,
+    pub battery_mode: String, // "long_life" | "balance" | "station" | "custom": health mode of the current charge window
     pub cpu_temp: i32,
     pub cpu_usage: u32,
     pub cpu_freq: u32,
@@ -80,7 +82,7 @@ pub fn collect_hardware_state(
         .map(|m| m.channels.values().any(|ch| matches!(ch, crate::hal::declarative::model_manifest::ChannelDef::WmiMailbox { .. })))
         .unwrap_or(false);
     // 1. Nanosecond EC state copy: Immediately drop lock to prevent cross-thread starvation
-    let (power_mode, fan_boost, battery_limit, mut cpu_fan_rpm, mut gpu_fan_rpm, is_mock) = {
+    let (power_mode, fan_boost, battery_window, mut cpu_fan_rpm, mut gpu_fan_rpm, is_mock) = {
         let ec = ec_state.lock();
         (
             ec.get_power_mode(),
@@ -89,7 +91,7 @@ pub fn collect_hardware_state(
             } else {
                 ec.is_fan_boost()
             },
-            ec.get_battery_limit(),
+            ec.get_battery_window(),
             ec.get_cpu_fan_rpm(),
             ec.get_gpu_fan_rpm(),
             ec.is_mock && !crate::hal::get_hardware_driver().is_hardware_supported(),
@@ -174,11 +176,14 @@ pub fn collect_hardware_state(
     let (battery_level, is_ac_online, is_charging) = crate::commands::power_cmd::get_live_power_status();
 
     let cfg = crate::system::config::load_config();
+    // The EC has not been read yet: report the saved window instead.
+    let battery_window = if battery_window.stop > 0 { battery_window } else { battery::active(&cfg) };
 
     HardwareState {
         power_mode,
         fan_boost,
-        battery_limit,
+        battery_limit: battery_window.stop,
+        battery_mode: battery::resolve_active_mode(&cfg, battery_window).to_string(),
         cpu_temp,
         cpu_usage: cpu.get_usage(),
         cpu_freq: cpu.get_current_mhz(),
@@ -398,8 +403,9 @@ pub fn toggle_oem_service(
             {
                 let ec = ec_clone.lock();
                 ec.set_power_mode(effective_mode);
-                if cfg_clone.battery_limit < 95 || cfg_clone.battery_hardware_limit_enabled {
-                    ec.set_battery_limit(cfg_clone.battery_limit);
+                let window = battery::active(&cfg_clone);
+                if window.stop < 95 || cfg_clone.battery_hardware_limit_enabled || !battery::is_factory_window(window) {
+                    ec.apply_battery_thresholds(window.start, window.stop, cfg_clone.battery_hardware_limit_enabled);
                 }
             }
             if let Some(v) = crate::driver::wmi_ec::wmi_read_ec(crate::driver::wmi_ec::ADDR_AC_RECOVERY) {

@@ -12,7 +12,8 @@ export interface DisplayMonitor {
 export interface HardwareState {
   power_mode: number;         // 1: Office, 2: Balance, 3: Beast, 4: Custom
   fan_boost: boolean;        // true if max fan
-  battery_limit: number;      // 80 or 100
+  battery_limit: number;      // stop-charging level: 100, 80, 60, or a custom value
+  battery_mode?: 'long_life' | 'balance' | 'station' | 'custom'; // health mode the charge window belongs to (absent on older hosts)
   cpu_temp: number;          // °C
   cpu_usage: number;         // %
   cpu_freq: number;          // MHz

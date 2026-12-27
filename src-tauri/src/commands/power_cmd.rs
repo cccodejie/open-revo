@@ -3,14 +3,18 @@
 
 use tauri::{AppHandle, Emitter, State};
 use crate::driver::ec_bridge::SharedEcBridge;
+use crate::system::power::battery::{self, ChargeThresholds};
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct PowerSettingsInfo {
     pub battery_percent: u8,
     pub is_ac_online: bool,
     pub is_charging: bool,           // Real hardware charging state (Win32 BatteryFlag & 0x08)
-    pub battery_mode: String,        // "long_life" (100) | "balance" (80) | "station" (60)
-    pub battery_limit: u8,           // actual hardware limit: 100, 80, 60, etc.
+    pub battery_mode: String,        // "long_life" (100) | "balance" (80) | "station" (60) | "custom"
+    pub battery_limit: u8,           // actual hardware stop-charge level: 100, 80, 60, or custom
+    pub battery_charge_start: u8,    // level (%) at which the EC resumes charging for battery_limit
+    pub battery_thresholds_supported: bool, // charge-window registers are directly writable (else presets only)
+    pub battery_custom: ChargeThresholds, // saved custom charge window (used by the custom card and mode)
     pub battery_hardware_limit_enabled: bool,
     pub usb_charge_enabled: bool,
     pub ac_recovery_enabled: bool,
@@ -402,14 +406,7 @@ pub fn set_fan_boost(
 pub fn set_battery_limit_internal(limit: u8, ec_state: &SharedEcBridge) -> Result<(), String> {
     ec_state.lock().set_battery_limit(limit);
     let mut cfg = crate::system::config::load_config();
-    cfg.battery_limit = limit;
-    cfg.battery_mode = if limit >= 95 {
-        "long_life".to_string()
-    } else if limit <= 65 {
-        "station".to_string()
-    } else {
-        "balance".to_string()
-    };
+    battery::set_active_stop(&mut cfg, limit);
     crate::system::config::save_config(&cfg);
     Ok(())
 }
@@ -428,15 +425,12 @@ pub fn read_power_settings(ec_state: &SharedEcBridge) -> PowerSettingsInfo {
     let cfg = crate::system::config::load_config();
     let (percent, _, is_charging) = get_live_power_status();
     let is_dc = is_dc_round_plugged_in();
-    let hw_limit = ec_state.lock().get_battery_limit();
-    let effective_limit = if hw_limit > 0 { hw_limit } else { cfg.battery_limit };
-    let mode = if effective_limit >= 95 {
-        "long_life".to_string()
-    } else if effective_limit <= 65 {
-        "station".to_string()
-    } else {
-        "balance".to_string()
+    let hardware = {
+        let window = ec_state.lock().get_battery_window();
+        // The EC has not been read yet: report the saved window instead.
+        if window.stop > 0 { window } else { battery::active(&cfg) }
     };
+    let mode = battery::resolve_active_mode(&cfg, hardware);
 
     let (usb_charge, ac_recovery) = read_ec_power_options(&cfg, crate::driver::wmi_ec::wmi_read_ec);
 
@@ -620,8 +614,11 @@ pub fn query_sleep_guard_registry_states(cfg: &crate::system::config::AppConfig)
         battery_percent: percent,
         is_ac_online: is_dc,
         is_charging,
-        battery_mode: mode,
-        battery_limit: effective_limit,
+        battery_mode: mode.to_string(),
+        battery_limit: hardware.stop,
+        battery_charge_start: hardware.start,
+        battery_thresholds_supported: crate::driver::ec_bridge::exposes_charge_window(),
+        battery_custom: cfg.battery_custom_window,
         battery_hardware_limit_enabled: cfg.battery_hardware_limit_enabled,
         usb_charge_enabled: usb_charge,
         ac_recovery_enabled: ac_recovery,
@@ -702,20 +699,38 @@ pub fn set_battery_mode(
     mode: String,
     ec_state: State<'_, SharedEcBridge>,
 ) -> Result<PowerSettingsInfo, String> {
-    let limit = match mode.as_str() {
-        "long_life" => 100,
-        "station" => 60,
-        _ => 80, // "balance"
-    };
+    let supports_window = crate::driver::ec_bridge::exposes_charge_window();
+    if mode == battery::CUSTOM_MODE && !supports_window {
+        return Err("当前机型仅支持三档预设，不支持自定义充电限制".to_string());
+    }
 
+    // Presets apply their factory window; "custom" applies the saved custom window.
     let mut cfg = crate::system::config::load_config();
-    cfg.battery_mode = mode.clone();
-    cfg.battery_limit = limit;
+    let window = battery::select_mode(&mut cfg, &mode);
     crate::system::config::save_config(&cfg);
 
-    ec_state.lock().apply_battery_limit_with_override(limit, cfg.battery_hardware_limit_enabled);
+    ec_state.lock().apply_battery_thresholds(window.start, window.stop, cfg.battery_hardware_limit_enabled);
 
-    Ok(get_power_settings(ec_state))
+    Ok(read_power_settings(ec_state.inner()))
+}
+
+/// Save the custom charge window and write it to the EC right away.
+#[tauri::command]
+pub fn set_battery_charge_thresholds(
+    start: u8,
+    stop: u8,
+    ec_state: State<'_, SharedEcBridge>,
+) -> Result<PowerSettingsInfo, String> {
+    if !crate::driver::ec_bridge::exposes_charge_window() {
+        return Err("当前机型仅支持三档预设，不支持自定义充电限制".to_string());
+    }
+    let mut cfg = crate::system::config::load_config();
+    let window = battery::apply_custom(&mut cfg, start, stop)?;
+    crate::system::config::save_config(&cfg);
+
+    ec_state.lock().apply_battery_thresholds(window.start, window.stop, cfg.battery_hardware_limit_enabled);
+
+    Ok(read_power_settings(ec_state.inner()))
 }
 
 #[tauri::command]

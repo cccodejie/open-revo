@@ -1,4 +1,5 @@
 pub mod arbiter;
+pub mod battery;
 pub mod ec_mode;
 pub mod fan_table;
 pub mod oem_sync;
@@ -275,14 +276,18 @@ pub fn spawn_hardware_state_restore(ec_for_restore: crate::driver::ec_bridge::Sh
             ec_for_restore.lock().set_power_mode_from_hardware(effective_power_mode);
             crate::log_info!("POWER_RESTORE", "Thin & light startup power mode applied via HAL: {:?}", hw_mode);
 
-            // Restore battery health limit via HAL if applicable
-            let batt_mode = match cfg.battery_limit {
+            // Restore battery charge window via HAL if applicable
+            let window = battery::active(&cfg);
+            let batt_mode = match window.stop {
                 100 => Some(crate::hal::BatteryHealthMode::LongLife),
                 80 => Some(crate::hal::BatteryHealthMode::Balance),
                 60 => Some(crate::hal::BatteryHealthMode::Station),
                 _ => None,
             };
-            if let Some(bm) = batt_mode {
+            if !battery::is_factory_window(window) && crate::driver::ec_bridge::exposes_charge_window() {
+                // A user-saved window has no preset twin: replay it the way it was saved.
+                ec_for_restore.lock().apply_battery_thresholds(window.start, window.stop, cfg.battery_hardware_limit_enabled);
+            } else if let Some(bm) = batt_mode {
                 let _ = hal.set_battery_health(bm);
             }
 
@@ -312,8 +317,10 @@ pub fn spawn_hardware_state_restore(ec_for_restore: crate::driver::ec_bridge::Sh
                 }
             }
 
-            if cfg.battery_limit < 95 || cfg.battery_hardware_limit_enabled {
-                ec.set_battery_limit(cfg.battery_limit);
+            // A user-saved charge window is re-asserted even at a 100% cutoff: an EC reset drops its resume level.
+            let window = battery::active(&cfg);
+            if window.stop < 95 || cfg.battery_hardware_limit_enabled || !battery::is_factory_window(window) {
+                ec.apply_battery_thresholds(window.start, window.stop, cfg.battery_hardware_limit_enabled);
             }
             ec.set_fan_boost(cfg.fan_boost);
         }
@@ -324,8 +331,9 @@ pub fn spawn_hardware_state_restore(ec_for_restore: crate::driver::ec_bridge::Sh
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(2500));
                 let cfg_delayed = crate::system::config::load_config();
-                if cfg_delayed.battery_hardware_limit_enabled && cfg_delayed.battery_limit < 95 {
-                    ec_delayed.lock().apply_battery_limit_with_override(cfg_delayed.battery_limit, true);
+                let window = battery::active(&cfg_delayed);
+                if cfg_delayed.battery_hardware_limit_enabled && (window.stop < 95 || !battery::is_factory_window(window)) {
+                    ec_delayed.lock().apply_battery_thresholds(window.start, window.stop, true);
                 }
             });
         }

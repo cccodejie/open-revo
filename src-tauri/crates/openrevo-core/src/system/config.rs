@@ -120,7 +120,11 @@ pub struct AppConfig {
 
     // Power & Battery Management (Official OEM Replica)
     #[serde(default = "default_battery_mode")]
-    pub battery_mode: String,     // "long_life" (100) | "balance" (80) | "station" (60)
+    pub battery_mode: String,     // "long_life" (100) | "balance" (80) | "station" (60) | "custom" (battery_custom_window)
+    #[serde(default)]
+    pub battery_charge_start: Option<u8>, // Resume level (%) for non-custom battery_limit; None = stock 5% hysteresis
+    #[serde(default = "crate::system::power::battery::default_custom_window")]
+    pub battery_custom_window: crate::system::power::battery::ChargeThresholds, // User-saved custom charge window
     #[serde(default)]
     pub battery_hardware_limit_enabled: bool, // Experimental hardware platform override for true cutoff
     #[serde(default)]
@@ -499,6 +503,8 @@ impl Default for AppConfig {
             cpu_freq_crash_guard: false,
 
             battery_mode: "balance".to_string(),
+            battery_charge_start: None,
+            battery_custom_window: crate::system::power::battery::default_custom_window(),
             battery_hardware_limit_enabled: false,
             usb_charge_enabled: false,
             ac_recovery_enabled: false,
@@ -1298,6 +1304,7 @@ fn load_config_from_disk() -> AppConfig {
                 cfg.power_mode_ac = 4;
             }
             if cfg.power_mode_battery == 0 { cfg.power_mode_battery = if cfg.power_mode == 1 { 1 } else { 2 }; }
+            super::power::battery::sanitize(&mut cfg);
             // Safety Guard: The legacy buggy default for gpu_oc_mem_mhz was 500 MHz, which caused
             // GPU artifacting and crash on normal memory chips. Auto-heal legacy 500 back to 0 MHz.
             if cfg.gpu_oc_mem_mhz == 500 {
