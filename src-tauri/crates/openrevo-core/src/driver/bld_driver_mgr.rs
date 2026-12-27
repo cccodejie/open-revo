@@ -894,10 +894,15 @@ impl BldDriverManager {
     // ---------------------------------------------------------------------
     const PMC2_IBF: u8 = 0x02;
     const PMC2_OBF: u8 = 0x01;
-    const PMC2_TIMEOUT_MS: u64 = 50;
+    const PMC2_IBF_TIMEOUT_MS: u64 = 250;
+    const PMC2_READ_TIMEOUT_MS: u64 = 250;
+    const PMC2_ACK_DRAIN_MS: u64 = 120;
+    const PMC2_SETTLE_MS: u64 = 80;
+
+    // All pmc2_*_inner helpers below require the caller to hold `io_lock`.
 
     fn pmc2_wait_ibf_clear(&self) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(Self::PMC2_TIMEOUT_MS);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(Self::PMC2_IBF_TIMEOUT_MS);
         loop {
             if let Some(status) = self.read_port(driver::PORT_PMC2_STATUS) {
                 if status & Self::PMC2_IBF == 0 {
@@ -911,8 +916,8 @@ impl BldDriverManager {
         }
     }
 
-    fn pmc2_wait_response(&self) -> Option<u8> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(Self::PMC2_TIMEOUT_MS);
+    fn pmc2_wait_obf(&self, timeout_ms: u64) -> Option<u8> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         loop {
             if let Some(status) = self.read_port(driver::PORT_PMC2_STATUS) {
                 if status & Self::PMC2_OBF != 0 {
@@ -926,40 +931,96 @@ impl BldDriverManager {
         }
     }
 
-    /// Raw PMC2 transaction: command byte -> 0x6C, data byte -> 0x68, one response byte <- 0x68.
-    pub fn pmc2_transaction(&self, command: u8, data: u8) -> Result<u8, String> {
-        let _lock = self.io_lock.lock();
+    /// Drain any pending/late bytes sitting in OBF before starting a fresh command,
+    /// so a late write-ACK can never be mistaken for the next read's response.
+    fn pmc2_drain_obf(&self) {
+        for _ in 0..16 {
+            if let Some(status) = self.read_port(driver::PORT_PMC2_STATUS) {
+                if status & Self::PMC2_OBF == 0 {
+                    break;
+                }
+            } else {
+                break;
+            }
+            let _ = self.read_port(driver::PORT_PMC2_DATA);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 
+    /// PMC2 write command (`F2`/`F3`/`F1 10`/`F1 11`): send cmd + data and let EC consume them.
+    ///
+    /// Write subcommands are fire-and-poll in the reference implementation (`TryWriteCommand`):
+    /// they do not guarantee an immediate OBF byte (and `F1 11` enable can take tens of ms to
+    /// apply). Drain an optional ACK if it arrives within a short window; a late ACK is also
+    /// cleaned up by `pmc2_drain_obf` before the next command. Actual application is verified
+    /// afterwards via `F1 12/13/14` reads.
+    fn pmc2_write_cmd_inner(&self, command: u8, data: u8) -> Result<(), String> {
+        self.pmc2_drain_obf();
         if !self.pmc2_wait_ibf_clear() {
-            return Err("ITE PMC2 busy: IBF never cleared".to_string());
+            return Err(format!("ITE PMC2 忙：发送 0x{:02X} 0x{:02X} 前 IBF 未清空", command, data));
         }
         if !self.write_port(driver::PORT_PMC2_STATUS, command) {
-            return Err(format!("ITE PMC2 failed to write command 0x{:02X}", command));
+            return Err(format!("ITE PMC2 写入命令端口失败：0x{:02X}", command));
         }
         if !self.pmc2_wait_ibf_clear() {
-            return Err("ITE PMC2 busy after command write".to_string());
+            return Err(format!("ITE PMC2 发送数据前 IBF 未清空（命令 0x{:02X}）", command));
         }
         if !self.write_port(driver::PORT_PMC2_DATA, data) {
-            return Err(format!("ITE PMC2 failed to write data 0x{:02X}", data));
+            return Err(format!("ITE PMC2 写入数据端口失败：0x{:02X}", data));
         }
-        self.pmc2_wait_response()
-            .ok_or_else(|| format!("ITE PMC2 no response for 0x{:02X} 0x{:02X}", command, data))
+        if !self.pmc2_wait_ibf_clear() {
+            return Err(format!("ITE PMC2 写入后 IBF 未清空（0x{:02X} 0x{:02X}）", command, data));
+        }
+        // Consume ACK byte if firmware emits one; absence is fine (verified by read-back).
+        let _ = self.pmc2_wait_obf(Self::PMC2_ACK_DRAIN_MS);
+        Ok(())
+    }
+
+    /// PMC2 read byte (`F1` family read subcommands `12`/`13`/`14`): expect one OBF byte.
+    fn pmc2_read_byte_inner(&self, subcommand: u8) -> Result<u8, String> {
+        self.pmc2_drain_obf();
+        if !self.pmc2_wait_ibf_clear() {
+            return Err(format!("ITE PMC2 忙：读取 0xF1 0x{:02X} 前 IBF 未清空", subcommand));
+        }
+        if !self.write_port(driver::PORT_PMC2_STATUS, 0xF1) {
+            return Err("ITE PMC2 写入读命令 0xF1 失败".to_string());
+        }
+        if !self.pmc2_wait_ibf_clear() {
+            return Err("ITE PMC2 发送读子命令前 IBF 未清空".to_string());
+        }
+        if !self.write_port(driver::PORT_PMC2_DATA, subcommand) {
+            return Err(format!("ITE PMC2 写入读子命令 0x{:02X} 失败", subcommand));
+        }
+        self.pmc2_wait_obf(Self::PMC2_READ_TIMEOUT_MS)
+            .ok_or_else(|| format!("ITE PMC2 读取 0xF1 0x{:02X} 超时（{}ms 内无 OBF 回包）", subcommand, Self::PMC2_READ_TIMEOUT_MS))
+    }
+
+    fn pmc2_read_status_inner(&self) -> Result<Pmc2ChargeStatus, String> {
+        let enabled = self.pmc2_read_byte_inner(0x12)? != 0;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let t1 = self.pmc2_read_byte_inner(0x13)?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let t2 = self.pmc2_read_byte_inner(0x14)?;
+        Ok(Pmc2ChargeStatus { enabled, t1, t2 })
     }
 
     /// Read live enable bit and both thresholds (F1 12/13/14).
     pub fn pmc2_read_status(&self) -> Result<Pmc2ChargeStatus, String> {
-        let enabled = self.pmc2_transaction(0xF1, 0x12)? != 0;
-        let t1 = self.pmc2_transaction(0xF1, 0x13)?;
-        let t2 = self.pmc2_transaction(0xF1, 0x14)?;
-        Ok(Pmc2ChargeStatus { enabled, t1, t2 })
+        let _lock = self.io_lock.lock();
+        self.pmc2_read_status_inner()
     }
 
     fn pmc2_write_pair(&self, t1: u8, t2: u8) -> Result<Pmc2ChargeStatus, String> {
-        self.pmc2_transaction(0xF2, t1)?;
-        self.pmc2_transaction(0xF3, t2)?;
-        self.pmc2_transaction(0xF1, 0x11)?;
+        let _lock = self.io_lock.lock();
+        self.pmc2_write_cmd_inner(0xF2, t1)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        self.pmc2_write_cmd_inner(0xF3, t2)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        self.pmc2_write_cmd_inner(0xF1, 0x11)?;
+        // Allow the EC control loop to apply the new charge profile before reading back.
+        std::thread::sleep(std::time::Duration::from_millis(Self::PMC2_SETTLE_MS));
 
-        let status = self.pmc2_read_status()?;
+        let status = self.pmc2_read_status_inner()?;
         if !status.enabled || status.t1 != t1 || status.t2 != t2 {
             crate::log_warn!(
                 "PMC2",
