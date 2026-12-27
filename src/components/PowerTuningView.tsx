@@ -50,7 +50,6 @@ interface BatteryThresholdEditorProps {
   stopLabel: string;
   saveText: string;
   hint: string;
-  disabled: boolean;
   saving: boolean;
   onFieldChange: (field: ThresholdField, value: string) => void;
   onSave: () => void;
@@ -59,7 +58,7 @@ interface BatteryThresholdEditorProps {
 
 /** Custom charge window editor: [xx]% 开始充电  [xx]% 停止充电  [保存]. Clicks never select the card behind it. */
 const BatteryThresholdEditor: React.FC<BatteryThresholdEditorProps> = ({
-  draft, startLabel, stopLabel, saveText, hint, disabled, saving, onFieldChange, onSave, registerInput,
+  draft, startLabel, stopLabel, saveText, hint, saving, onFieldChange, onSave, registerInput,
 }) => {
   const field = (name: ThresholdField, label: string) => (
     <label className="battery-threshold-field" title={hint}>
@@ -72,7 +71,6 @@ const BatteryThresholdEditor: React.FC<BatteryThresholdEditorProps> = ({
         step={1}
         inputMode="numeric"
         value={draft[name]}
-        disabled={disabled}
         aria-label={`${label} %`}
         onChange={(e) => onFieldChange(name, e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
@@ -86,7 +84,7 @@ const BatteryThresholdEditor: React.FC<BatteryThresholdEditorProps> = ({
     <div className="battery-threshold-editor" onClick={(e) => e.stopPropagation()}>
       {field('start', startLabel)}
       {field('stop', stopLabel)}
-      <RevButton size="sm" variant="outline" loading={saving} disabled={disabled || saving} title={hint} onClick={onSave}>
+      <RevButton size="sm" variant="outline" loading={saving} disabled={saving} title={hint} onClick={onSave}>
         {saveText}
       </RevButton>
     </div>
@@ -142,8 +140,6 @@ export const PowerTuningView: React.FC = () => {
   const [thresholdFeedback, setThresholdFeedback] = useState<{ text: string; error: boolean } | null>(null);
   const thresholdInputs = useRef<Record<ThresholdField, HTMLInputElement | null>>({ start: null, stop: null });
   const reportedCustom = JSON.stringify(powerInfo.battery_custom ?? null);
-  // Only an explicit "no" from the host disables the editor; older hosts simply omit the flag.
-  const thresholdsUnsupported = powerInfo.battery_thresholds_supported === false;
 
   useEffect(() => {
     // Follow the saved custom window reported by the host, but never overwrite a field being typed in.
@@ -169,10 +165,6 @@ export const PowerTuningView: React.FC = () => {
 
   const handleSaveBatteryThresholds = async () => {
     if (loading || savingThresholds || busy.current) return;
-    if (thresholdsUnsupported) {
-      setThresholdFeedback({ text: i18n.power.bat_threshold_unsupported, error: true });
-      return;
-    }
     const fail = (text: string) => setThresholdFeedback({ text, error: true });
     const start = Number(customDraft.start);
     const stop = Number(customDraft.stop);
@@ -207,10 +199,6 @@ export const PowerTuningView: React.FC = () => {
 
   const handleSelectBatteryMode = async (mode: string) => {
     if (loading || savingThresholds || busy.current) return;
-    if (mode === 'custom' && thresholdsUnsupported) {
-      setThresholdFeedback({ text: i18n.power.bat_threshold_unsupported, error: true });
-      return;
-    }
     setLoading(true);
     setPowerInfo((prev) => ({ ...prev, battery_mode: mode }));
     try {
@@ -682,8 +670,7 @@ export const PowerTuningView: React.FC = () => {
                   startLabel={i18n.power.bat_charge_start_label}
                   stopLabel={i18n.power.bat_charge_stop_label}
                   saveText={i18n.power.bat_threshold_save}
-                  hint={thresholdsUnsupported ? i18n.power.bat_threshold_unsupported : i18n.power.bat_threshold_hint}
-                  disabled={thresholdsUnsupported}
+                  hint={i18n.power.bat_threshold_hint}
                   saving={savingThresholds}
                   onFieldChange={handleThresholdFieldChange}
                   onSave={handleSaveBatteryThresholds}

@@ -65,6 +65,14 @@ pub fn handle(action: &str, val: &serde_json::Value, app: Option<&AppHandle>) ->
         }
         "select_battery_mode" => {
             if let Some(mode) = val.get("mode").and_then(|v| v.as_str()) {
+                if mode == "custom" && !crate::driver::ec_bridge::has_ec_byte_transport() {
+                    crate::system::slint_window::send_slint_ipc_message(serde_json::json!({
+                        "action": "battery_threshold_result",
+                        "ok": false,
+                        "text": "当前机型暂不支持自定义充电阈值写入（无标准 EC 读写通道），请使用三档预设模式或点击保存查看详情",
+                    }));
+                    return true;
+                }
                 // Preset modes apply their factory window; "custom" re-applies the saved custom window.
                 let mut cfg = crate::system::config::load_config();
                 let window = crate::system::power::battery::select_mode(&mut cfg, mode);
@@ -76,13 +84,6 @@ pub fn handle(action: &str, val: &serde_json::Value, app: Option<&AppHandle>) ->
             true
         }
         "set_battery_charge_thresholds" => {
-            let bundle = crate::system::i18n::get_active_locale_bundle();
-            let tr = |key: &str, fallback: &str| -> String {
-                match crate::system::i18n::lookup_str(&bundle, key) {
-                    Some(s) => s.to_string(),
-                    None => fallback.to_string(),
-                }
-            };
             let send_result = |ok: bool, text: String| {
                 crate::system::slint_window::send_slint_ipc_message(serde_json::json!({
                     "action": "battery_threshold_result",
@@ -94,45 +95,44 @@ pub fn handle(action: &str, val: &serde_json::Value, app: Option<&AppHandle>) ->
             let (Some(start), Some(stop)) = (val.get("start").and_then(|v| v.as_i64()), val.get("stop").and_then(|v| v.as_i64())) else {
                 return true;
             };
-            if !crate::driver::ec_bridge::exposes_charge_window() {
-                send_result(false, tr("power.bat_threshold_unsupported", "当前机型仅支持三档预设，不支持自定义充电限制"));
-                return true;
-            }
-            if start < 1 || start > 100 || stop < 1 || stop > 100 || start >= stop {
-                send_result(false, tr("power.bat_threshold_invalid", "电量百分比需为 1~100 的整数，且开始充电百分比必须低于停止充电百分比"));
+            // Keep out-of-range values out of the u8 cast.
+            if !(0..=255).contains(&start) || !(0..=255).contains(&stop) {
+                let bundle = crate::system::i18n::get_active_locale_bundle();
+                let msg = crate::system::i18n::lookup_str(&bundle, "power.bat_threshold_invalid")
+                    .unwrap_or("电量百分比需为 1~100 的整数，且开始充电百分比必须低于停止充电百分比")
+                    .to_string();
+                send_result(false, msg);
                 return true;
             }
 
             let (start_u8, stop_u8) = (start as u8, stop as u8);
-            if let Some(app_handle) = app {
-                let state: tauri::State<crate::driver::ec_bridge::SharedEcBridge> = app_handle.state();
-                match crate::commands::hardware_cmd::set_battery_charge_thresholds(start_u8, stop_u8, state) {
-                    Ok(_) => {
-                        send_result(true, format!("{}{} {}% / {} {}%",
-                            tr("power.bat_threshold_saved", "已写入硬件："),
-                            tr("power.bat_charge_start_label", "开始充电"), start_u8,
-                            tr("power.bat_charge_stop_label", "停止充电"), stop_u8));
-                        sync_slint_power_state();
-                    }
-                    Err(e) => {
-                        send_result(false, tr("power.bat_threshold_write_failed", "写入充电限制失败：") + e.as_str());
-                    }
+            let ec = match app {
+                Some(app_handle) => {
+                    let state: tauri::State<crate::driver::ec_bridge::SharedEcBridge> = app_handle.state();
+                    state.inner().clone()
                 }
-            } else {
-                // Headless Slint daemon mode (no Tauri AppHandle): write via global EC bridge.
-                let mut cfg = crate::system::config::load_config();
-                if let Err(e) = crate::system::power::battery::apply_custom(&mut cfg, start_u8, stop_u8) {
+                None => crate::driver::ec_bridge::get_global_ec(),
+            };
+
+            match crate::commands::power_cmd::set_battery_charge_thresholds_internal(start_u8, stop_u8, &ec) {
+                Ok(()) => {
+                    let bundle = crate::system::i18n::get_active_locale_bundle();
+                    let tr = |key: &str, fallback: &str| -> String {
+                        match crate::system::i18n::lookup_str(&bundle, key) {
+                            Some(s) => s.to_string(),
+                            None => fallback.to_string(),
+                        }
+                    };
+                    send_result(true, format!("{}{} {}% / {} {}%",
+                        tr("power.bat_threshold_saved", "已写入硬件："),
+                        tr("power.bat_charge_start_label", "开始充电"), start_u8,
+                        tr("power.bat_charge_stop_label", "停止充电"), stop_u8));
+                    sync_slint_power_state();
+                }
+                Err(e) => {
+                    // Failure is reported honestly; typed values on the card are left untouched.
                     send_result(false, e);
-                    return true;
                 }
-                let _ = crate::system::config::save_config(&cfg);
-                let ec = crate::driver::ec_bridge::get_global_ec();
-                ec.lock().apply_battery_thresholds(start_u8, stop_u8, cfg.battery_hardware_limit_enabled);
-                send_result(true, format!("{}{} {}% / {} {}%",
-                    tr("power.bat_threshold_saved", "已写入硬件："),
-                    tr("power.bat_charge_start_label", "开始充电"), start_u8,
-                    tr("power.bat_charge_stop_label", "停止充电"), stop_u8));
-                sync_slint_power_state();
             }
             true
         }

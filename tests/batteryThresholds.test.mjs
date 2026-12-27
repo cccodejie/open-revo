@@ -141,22 +141,23 @@ test('a rejected write is reported and the typed values stay put', async (t) => 
   assert.equal(state.field('start').props.value, '60');
 });
 
-test('custom editor and card are disabled where only presets exist', async (t) => {
+test('custom editor stays clickable and delegates verification to the host even when support flag is false', async (t) => {
   const state = fixture(t, { ...reported, battery_thresholds_supported: false });
   await state.boot();
-  assert.ok(state.inputs().every((input) => input.props.disabled === true));
-  assert.equal(state.saveButton().props.disabled, true);
-  // Older hosts omit the flag: only an explicit "no" disables the editor.
-  const legacy = fixture(t);
-  await legacy.boot({ ...reported, battery_thresholds_supported: undefined });
-  assert.ok(legacy.inputs().every((input) => input.props.disabled === false));
+  // Never lock out the editor from a guessed capability flag: inputs and Save remain clickable.
+  assert.ok(state.inputs().every((input) => !input.props.disabled));
+  assert.equal(state.saveButton().props.disabled, false);
 
+  state.type('start', '45');
   act(() => { state.saveButton().props.onClick(); });
-  assert.equal(state.requests.length, 1, 'disabled custom editor must not invoke the host');
-  act(() => { state.card('custom').props.onClick(); });
-  assert.equal(state.requests.length, 1, 'selecting custom on preset-only hardware is a no-op');
+  assert.equal(state.requests.length, 2, 'Save delegates to host for real write + read-back verification');
+  assert.equal(state.requests.at(-1).command, 'set_battery_charge_thresholds');
+
+  // Host reports that this machine has no write channel: show honest error, keep typed values.
+  await state.complete(state.requests.at(-1), '当前机型暂不支持自定义充电阈值写入', true);
   assert.equal(state.feedback().props.role, 'alert');
-  assert.equal(state.feedback().children.join(''), zh.power.bat_threshold_unsupported);
+  assert.equal(state.feedback().children.join(''), `${zh.power.bat_threshold_write_failed}当前机型暂不支持自定义充电阈值写入`);
+  assert.equal(state.field('start').props.value, '45');
 });
 
 test('clicking the editor never selects the card, while card and preset clicks switch modes', async (t) => {

@@ -47,11 +47,16 @@ impl Default for HardwareStateCache {
 /// Anywhere else a charge window degrades to the nearest health preset through
 /// the HAL, so the UI must not promise a custom resume level.
 pub fn exposes_charge_window() -> bool {
-    wmi_ec::is_acpi_driver_available()
+    has_ec_byte_transport()
         || crate::hal::platform_probe::is_tongfang_family()
         || crate::hal::declarative::load_matched_manifest()
             .map(|m| m.channels.values().any(|c| matches!(c, crate::hal::declarative::model_manifest::ChannelDef::AcpiIoctl { .. })))
             .unwrap_or(false)
+}
+
+/// Whether a real byte-level EC transport (kernel driver or Mulong WMI mailbox) is ready.
+pub fn has_ec_byte_transport() -> bool {
+    wmi_ec::is_acpi_driver_available() || crate::driver::wmi_mulong::is_mulong_available()
 }
 
 /// Fold the polled charge-limit registers into the window the hardware enforces.
@@ -525,6 +530,78 @@ impl EcBridge {
                 stop, start, hardware_override, final_mode_byte
             );
         });
+    }
+
+    /// Synchronously write a custom charge window to EC registers and verify via read-back.
+    ///
+    /// Unlike `apply_battery_thresholds` (which fires-and-forgets on a worker thread for preset
+    /// switches), this is used by the Custom Save action so the UI only reports success and
+    /// activates custom mode when the hardware actually accepted the threshold. Cache and
+    /// persistent config are updated by the caller only after this returns `Ok(())`.
+    pub fn apply_battery_thresholds_verified(&self, start: u8, stop: u8, hardware_override: bool) -> Result<(), String> {
+        if !(1..=100).contains(&start) || !(1..=100).contains(&stop) || start >= stop {
+            return Err("电量百分比需为 1~100 的整数，且开始充电百分比必须低于停止充电百分比".to_string());
+        }
+        // Require a real EC byte-transport. Tongfang/Mulong EC registers (ADDR_BATTERY_LIMIT_UP/DOWN)
+        // are not proven on WMI-mailbox-only models (e.g. Xingyao 14 P916F, where limit uses PMC2 0x68/0x6C).
+        if !has_ec_byte_transport() {
+            return Err(
+                "当前机型暂不支持自定义充电阈值写入：主板未开放标准 EC 读写通道（无 ACPIDriver / Mulong 邮箱），其充电保护走专用控制口，三档预设不受影响。已输入的数值已为你保留。"
+                    .to_string(),
+            );
+        }
+
+        let mode_code = match battery::mode_for_stop(stop) {
+            "long_life" => wmi_ec::BATTERY_MODE_LONGLIFE,
+            "station" => wmi_ec::BATTERY_MODE_STATION,
+            _ => wmi_ec::BATTERY_MODE_BALANCE,
+        };
+
+        let is_declarative = crate::hal::declarative::load_matched_manifest().is_some();
+        if !is_declarative && stop >= 95 {
+            let cur_id = wmi_ec::wmi_read_ec(wmi_ec::ADDR_PLATFORM_REAL_ID).unwrap_or(0x07);
+            let restore_id = if cur_id == 0x04 || cur_id == 0x05 { 0x07 } else { cur_id };
+            wmi_ec::wmi_write_ec(wmi_ec::ADDR_PLATFORM_REAL_ID, restore_id);
+            wmi_ec::wmi_write_ec(wmi_ec::ADDR_BATTERY_PLATFORM_OVERRIDE, wmi_ec::BATTERY_OVERRIDE_RESET_VALUE);
+        }
+
+        if !wmi_ec::wmi_write_ec(wmi_ec::ADDR_BATTERY_LIMIT_UP, stop) {
+            return Err("写入停充上限寄存器失败（EC 未应答）".to_string());
+        }
+        if !wmi_ec::wmi_write_ec(wmi_ec::ADDR_BATTERY_LIMIT_DOWN, start) {
+            return Err("写入开充下限寄存器失败（EC 未应答）".to_string());
+        }
+        let mode_ok = wmi_ec::wmi_modify_ec(wmi_ec::ADDR_BATTERY_PROTECTION_MODE, |cur_bat_mode| {
+            (cur_bat_mode & wmi_ec::TOUCHPAD_BITMASK) | mode_code
+        }).is_some();
+        if !mode_ok {
+            return Err("更新电池保护模式寄存器失败".to_string());
+        }
+
+        // Read-back verification on the stop register before declaring success.
+        thread::sleep(Duration::from_millis(30));
+        match wmi_ec::wmi_read_ec(wmi_ec::ADDR_BATTERY_LIMIT_UP) {
+            Some(v) if (v & 0x7F) == stop => {}
+            Some(v) => {
+                return Err(format!("EC 回读校验未通过：请求停充 {}%，实际回读 {}%（固件可能拒绝了该阈值）", stop, v & 0x7F));
+            }
+            None => return Err("写入后回读停充上限失败，无法确认主板已接受设置".to_string()),
+        }
+
+        {
+            let mut c = self.cache.lock();
+            c.battery_limit = stop;
+            c.battery_charge_start = start;
+            c.battery_window_custom = !battery::is_factory_window(ChargeThresholds { start, stop });
+            c.battery_limit_cooldown_until = Instant::now() + Duration::from_secs(5);
+        }
+
+        crate::log_info!(
+            "EC_BATTERY",
+            "Verified custom charge window applied: start={}%, stop={}%, hw_override={}",
+            start, stop, hardware_override
+        );
+        Ok(())
     }
 
     pub fn get_cpu_fan_rpm(&self) -> u16 {

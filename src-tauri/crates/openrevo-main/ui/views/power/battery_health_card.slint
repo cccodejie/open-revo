@@ -24,10 +24,6 @@ export component BatteryHealthCard inherits Rectangle {
     }
 
     function try_save() {
-        if (!root.battery_thresholds_supported) {
-            root.local_error = root.t("power.bat_threshold_unsupported", "当前机型仅支持三档预设，不支持自定义充电限制");
-            return;
-        }
         let s = start_edit.text.to-float();
         let e = end_edit.text.to-float();
         if (start_edit.text == "" || end_edit.text == "" || s != Math.round(s) || e != Math.round(e) || s < 1 || s > 100 || e < 1 || e > 100 || s >= e) {
@@ -255,7 +251,6 @@ export component BatteryHealthCard inherits Rectangle {
                     background: root.battery_mode == "custom" ? #f59e0b14 : AppTheme.surface_pill;
                     border-width: 1px;
                     border-color: root.battery_mode == "custom" ? #f59e0b70 : AppTheme.border_subtle;
-                    opacity: root.battery_thresholds_supported ? 1.0 : 0.55;
 
                     VerticalLayout {
                         padding: 8px;
@@ -265,9 +260,12 @@ export component BatteryHealthCard inherits Rectangle {
                         Rectangle {
                             height: 32px;
                             TouchArea {
-                                mouse-cursor: root.battery_thresholds_supported ? pointer : default;
-                                enabled: root.battery_thresholds_supported;
-                                clicked => { root.select_battery_mode("custom"); }
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    // Always editable: selecting custom with unsaved edits applies saved values;
+                                    // users can click Save to write their typed values directly.
+                                    root.select_battery_mode("custom");
+                                }
                             }
                             HorizontalLayout {
                                 spacing: 10px;
@@ -326,7 +324,6 @@ export component BatteryHealthCard inherits Rectangle {
                                 height: 26px;
                                 font-size: 11px;
                                 input-type: InputType.number;
-                                read-only: !root.battery_thresholds_supported;
                                 y: (parent.height - self.height) / 2;
                                 accepted => { root.try_save(); }
                             }
@@ -347,7 +344,6 @@ export component BatteryHealthCard inherits Rectangle {
                                 height: 26px;
                                 font-size: 11px;
                                 input-type: InputType.number;
-                                read-only: !root.battery_thresholds_supported;
                                 y: (parent.height - self.height) / 2;
                                 accepted => { root.try_save(); }
                             }
@@ -362,14 +358,13 @@ export component BatteryHealthCard inherits Rectangle {
                                 width: 54px;
                                 height: 26px;
                                 border-radius: 4px;
-                                background: save_ta.has-hover && root.battery_thresholds_supported ? #38bdf826 : #38bdf814;
+                                background: save_ta.has-hover ? #38bdf826 : #38bdf814;
                                 border-width: 1px;
                                 border-color: #38bdf880;
                                 y: (parent.height - self.height) / 2;
 
                                 save_ta := TouchArea {
-                                    mouse-cursor: root.battery_thresholds_supported ? pointer : default;
-                                    enabled: root.battery_thresholds_supported;
+                                    mouse-cursor: pointer;
                                     clicked => { root.try_save(); }
                                 }
                                 Text {

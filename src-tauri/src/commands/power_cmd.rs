@@ -617,7 +617,7 @@ pub fn query_sleep_guard_registry_states(cfg: &crate::system::config::AppConfig)
         battery_mode: mode.to_string(),
         battery_limit: hardware.stop,
         battery_charge_start: hardware.start,
-        battery_thresholds_supported: crate::driver::ec_bridge::exposes_charge_window(),
+        battery_thresholds_supported: crate::driver::ec_bridge::has_ec_byte_transport(),
         battery_custom: cfg.battery_custom_window,
         battery_hardware_limit_enabled: cfg.battery_hardware_limit_enabled,
         usb_charge_enabled: usb_charge,
@@ -699,9 +699,9 @@ pub fn set_battery_mode(
     mode: String,
     ec_state: State<'_, SharedEcBridge>,
 ) -> Result<PowerSettingsInfo, String> {
-    let supports_window = crate::driver::ec_bridge::exposes_charge_window();
+    let supports_window = crate::driver::ec_bridge::has_ec_byte_transport();
     if mode == battery::CUSTOM_MODE && !supports_window {
-        return Err("当前机型仅支持三档预设，不支持自定义充电限制".to_string());
+        return Err("当前机型暂不支持自定义充电阈值写入，请使用三档预设模式".to_string());
     }
 
     // Presets apply their factory window; "custom" applies the saved custom window.
@@ -714,22 +714,32 @@ pub fn set_battery_mode(
     Ok(read_power_settings(ec_state.inner()))
 }
 
+/// Shared verified custom-threshold writer used by both Tauri and Slint IPC entry points.
+/// Config is only persisted after the hardware write and read-back succeed.
+pub fn set_battery_charge_thresholds_internal(
+    start: u8,
+    stop: u8,
+    ec: &SharedEcBridge,
+) -> Result<(), String> {
+    let mut cfg = crate::system::config::load_config();
+    let window = battery::validate(start, stop)?;
+
+    ec.lock().apply_battery_thresholds_verified(window.start, window.stop, cfg.battery_hardware_limit_enabled)?;
+
+    battery::apply_custom(&mut cfg, window.start, window.stop)?;
+    crate::system::config::save_config(&cfg);
+    Ok(())
+}
+
 /// Save the custom charge window and write it to the EC right away.
-#[tauri::command]
+/// Returns an error if the hardware channel is unavailable or the write fails read-back.
+#[tauri::command(async)]
 pub fn set_battery_charge_thresholds(
     start: u8,
     stop: u8,
     ec_state: State<'_, SharedEcBridge>,
 ) -> Result<PowerSettingsInfo, String> {
-    if !crate::driver::ec_bridge::exposes_charge_window() {
-        return Err("当前机型仅支持三档预设，不支持自定义充电限制".to_string());
-    }
-    let mut cfg = crate::system::config::load_config();
-    let window = battery::apply_custom(&mut cfg, start, stop)?;
-    crate::system::config::save_config(&cfg);
-
-    ec_state.lock().apply_battery_thresholds(window.start, window.stop, cfg.battery_hardware_limit_enabled);
-
+    set_battery_charge_thresholds_internal(start, stop, ec_state.inner())?;
     Ok(read_power_settings(ec_state.inner()))
 }
 
